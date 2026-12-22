@@ -1,7 +1,7 @@
-id=mihomo_tproxy
-name=TunClash 内核
-version=v1.6.8
-versionCode=29
+id=TunClash
+name=TunClash
+version=v1.6.9
+versionCode=30
 author=TunClash
-description=Root 级 mihomo 透明代理（TUN 全局接管，不占用 VPN 入口）。内置 WebUI，可脱离 App 独立使用；配合 TunClash App 体验更佳。
-updateJson=https://raw.githubusercontent.com/De4869/tunclash/main/update.json
+description=Root 级 mihomo 透明代理（TUN 全局接管，不占用 VPN 入口）。刷入可选一键安装配套 App，自带独立 WebUI 亦可脱离 App 使用。
+updateJson=https://raw.githubusercontent.com/De4869/TunClash/main/update.json

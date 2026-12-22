@@ -86,7 +86,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
           cp "$APK" "TunClash-${TAG}.apk"
-          (cd module && zip -qr "../TunClash-Module-${TAG}.zip" .)
+          rm -rf module/app
+          (cd module && zip -qr "../TunClash-Module-Lite-${TAG}.zip" .)
+          mkdir -p module/app
+          cp "$APK" module/app/TunClash.apk
+          (cd module && zip -qr -n .apk "../TunClash-Module-Full-${TAG}.zip" .)
+          rm -rf module/app
           ls -lh TunClash-*
 
       - name: Extract release notes
@@ -109,7 +114,8 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" \
             "TunClash-${TAG}.apk" \
-            "TunClash-Module-${TAG}.zip" \
+            "TunClash-Module-Full-${TAG}.zip" \
+            "TunClash-Module-Lite-${TAG}.zip" \
             --draft \
             --title "$TAG" \
             --notes-file release-notes.md

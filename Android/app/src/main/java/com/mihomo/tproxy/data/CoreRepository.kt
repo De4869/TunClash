@@ -1959,8 +1959,8 @@ class CoreRepository(
         emitMessage("正在检查更新…")
         scope.launch {
             val current = BuildConfig.VERSION_NAME
-            val rel = CoreUpdater.latestRelease("De4869/tunclash", true)
-                ?: CoreUpdater.latestRelease("De4869/tunclash", false)
+            val rel = CoreUpdater.latestRelease("De4869/TunClash", true)
+                ?: CoreUpdater.latestRelease("De4869/TunClash", false)
             if (rel != null) {
                 val latest = rel.tag.trim().removePrefix("v")
                 val hasNewer = CoreUpdater.isNewer(latest, current)
@@ -1984,8 +1984,8 @@ class CoreRepository(
                 }
                 return@launch
             }
-            val tag = CoreUpdater.tagFromRedirect("De4869/tunclash", true)
-                ?: CoreUpdater.tagFromRedirect("De4869/tunclash", false)
+            val tag = CoreUpdater.tagFromRedirect("De4869/TunClash", true)
+                ?: CoreUpdater.tagFromRedirect("De4869/TunClash", false)
             if (tag != null) {
                 val latest = tag.trim().removePrefix("v")
                 val hasNewer = CoreUpdater.isNewer(latest, current)

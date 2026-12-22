@@ -355,7 +355,7 @@ async function loadDiagnostics(){
     const rMark=(cfg&&cfg["routing-mark"])||0;
     const tunStack=(cfg&&cfg.tun&&cfg.tun.stack)||"Mixed";
     const cmd="D="+DIR+"; "+
-      "echo mod=$(sed -n 's/^version=//p' /data/adb/modules/mihomo_tproxy/module.prop 2>/dev/null | head -n1); "+
+      "echo mod=$(sed -n 's/^version=//p' /data/adb/modules/TunClash/module.prop /data/adb/modules/mihomo_tproxy/module.prop 2>/dev/null | head -n1); "+
       "echo core=$(cat $D/.version 2>/dev/null); "+
       "echo running=$(sh $D/ctl.sh status 2>/dev/null); "+
       "echo uplink=$(ip rule show 2>/dev/null | grep -E '^(31000|22000):' | sed -n 's/.* lookup \\([^ ]*\\).*/\\1/p' | head -n1); "+

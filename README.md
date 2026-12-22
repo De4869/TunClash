@@ -1,7 +1,7 @@
 # TunClash · mihomo 透明代理
 
-[![CI](https://github.com/De4869/tunclash/actions/workflows/ci.yml/badge.svg)](https://github.com/De4869/tunclash/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/De4869/tunclash)](https://github.com/De4869/tunclash/releases)
+[![CI](https://github.com/De4869/TunClash/actions/workflows/ci.yml/badge.svg)](https://github.com/De4869/TunClash/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/De4869/TunClash)](https://github.com/De4869/TunClash/releases)
 ![Android](https://img.shields.io/badge/Android-8.0%2B-3ddc84)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -70,17 +70,18 @@ tunclash/
 
 ### 3.1 下载
 
-发布产物位于 [Releases](https://github.com/De4869/tunclash/releases) 页面：
+发布产物位于 [Releases](https://github.com/De4869/TunClash/releases) 页面：
 
 | 文件 | 用途 |
 |---|---|
-| `TunClash-v1.6.8.apk` | Android 控制面板 App（内置一键安装内核与脚本） |
-| `TunClash-Module-v1.6.8.zip` | KernelSU / Magisk 模块（可选，含独立 WebUI，可脱离 App 运行） |
+| `TunClash-v1.6.9.apk` | 独立 Android 控制面板 App（内置一键安装内核与脚本） |
+| `TunClash-Module-Full-v1.6.9.zip` | 完整模块包（内置配套 App 交互安装与独立 WebUI，KernelSU 商店默认包） |
+| `TunClash-Module-Lite-v1.6.9.zip` | 精简纯模块包（不含 App，仅内核与独立 WebUI，体积更小） |
 
 ### 3.2 只装 App（推荐）
 
 ```bash
-adb install -r TunClash-v1.6.8.apk
+adb install -r TunClash-v1.6.9.apk
 ```
 
 1. 打开 App，在 KernelSU / Magisk 弹窗中授予 Root 权限（勾选记住）。
@@ -91,11 +92,11 @@ adb install -r TunClash-v1.6.8.apk
 ### 3.3 安装模块（可选）
 
 ```bash
-adb push TunClash-Module-v1.6.8.zip /data/local/tmp/
-adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-v1.6.8.zip"
+adb push TunClash-Module-Full-v1.6.9.zip /data/local/tmp/
+adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.6.9.zip"
 ```
 
-模块负责释放内核 / geo / `ctl.sh` 脚本、按 `/data/adb/mihomo_tproxy/auto_start` 开机拉起内核并提供 KernelSU WebUI；与 App 共用同一套运行时目录，状态双向同步。
+模块刷入时会释放内核 / geo / `ctl.sh` 脚本、按 `/data/adb/mihomo_tproxy/auto_start` 开机拉起内核并提供 KernelSU WebUI；刷入 `Full` 完整包时会自动询问是否一并安装配套 TunClash App（**音量+ 立即安装 / 8 秒无操作默认按推荐安装**，**音量- 跳过仅保留模块与 WebUI**），如只需独立模块也可直接刷入 `Lite` 精简包。两者与 App 共用同一套运行时目录，状态双向同步。
 
 > **IPv6 与 Google Play 说明**：
 > - 「IPv6」开关关闭时（默认），TUN 仍保持双栈（含 IPv6 地址与路由），但内核规则 `IP-CIDR6,::/0,REJECT` 与仅针对 TUN 出口（`-o mihomo0`）的定向 `ip6tables` 拒绝规则会让应用快速回落至 IPv4，**不在系统层全局封锁 IPv6**，蜂窝网卡上的 VoLTE / IMS 通话与短信完全不受影响；热重载切换 IPv6 开关时会自动同步。

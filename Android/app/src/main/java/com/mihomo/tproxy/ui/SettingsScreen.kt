@@ -886,9 +886,9 @@ fun SettingsCategoryScreen(
                     )
                     ExpressiveListItem(
                         title = "开源仓库",
-                        subtitle = "github.com/De4869/tunclash",
+                        subtitle = "github.com/De4869/TunClash",
                         position = ExpressiveItemPosition.MIDDLE,
-                        onClick = { runCatching { uriHandler.openUri("https://github.com/De4869/tunclash") } }
+                        onClick = { runCatching { uriHandler.openUri("https://github.com/De4869/TunClash") } }
                     )
                     ExpressiveListItem(
                         title = "检查应用更新",
@@ -971,7 +971,7 @@ fun SettingsCategoryScreen(
                 Button(onClick = {
                     runCatching {
                         uriHandler.openUri(
-                            update.appUpdateUrl.ifBlank { "https://github.com/De4869/tunclash/releases/latest" }
+                            update.appUpdateUrl.ifBlank { "https://github.com/De4869/TunClash/releases/latest" }
                         )
                     }
                     showAppUpdate = false
