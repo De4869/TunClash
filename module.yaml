@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/KernelSU-Modules/tools/main/schemas/module.schema.json
+schemaVersion: 1
+id: mihomo_tproxy
+name: TunClash
+summary: Root 级 mihomo（Clash.Meta）透明代理模块：TUN 全局接管不占 VPN 槽位，支持零延迟切网、节点异常自切、热点共享与独立 WebUI。
+description: README.md
+license: MIT
+homepage: https://github.com/De4869/tunclash
+support: https://github.com/De4869/tunclash/issues
+tags:
+  - proxy
+  - network
+  - tun
+  - mihomo
+  - clash
+  - webui
+icon: docs/img/icon.png
+metamodule: false
+kind: module
+authors:
+  - name: De4869
+    url: https://github.com/De4869
+compatibility:
+  androidMinApi: 26
+  architectures:
+    - arm64-v8a
+release:
+  assetPattern: "TunClash-Module-*.zip"
