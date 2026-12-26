@@ -1,9 +1,9 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 MOD_VER=$(sed -n 's/^version=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VER" ] && MOD_VER="v1.7.1"
+[ -z "$MOD_VER" ] && MOD_VER="v1.8.0"
 MOD_VC=$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VC" ] && MOD_VC="32"
+[ -z "$MOD_VC" ] && MOD_VC="33"
 
 ui_print "****************************************"
 ui_print "  TunClash $MOD_VER"
@@ -181,6 +181,8 @@ chmod 755 $DIR/gen.sh
 [ -f $DIR/subs.list ] || : > $DIR/subs.list
 cp -f $MODPATH/update_core.sh $DIR/update_core.sh
 chmod 755 $DIR/update_core.sh
+cp -f $MODPATH/update_geo.sh $DIR/update_geo.sh
+chmod 755 $DIR/update_geo.sh
 ui_print "- 安装控制脚本与切网守护"
 cp -f $MODPATH/ctl.sh $DIR/ctl.sh
 chmod 755 $DIR/ctl.sh

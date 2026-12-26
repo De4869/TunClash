@@ -135,11 +135,13 @@ object Routes {
 
 class MainActivity : ComponentActivity() {
     private val pendingProfileUrl = mutableStateOf("")
+    private val pendingProfileName = mutableStateOf("")
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingProfileUrl.value = intent.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL).orEmpty()
+        pendingProfileName.value = intent.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME).orEmpty()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -150,12 +152,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val factory = AppViewModelFactory(appContainer)
         pendingProfileUrl.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL).orEmpty()
+        pendingProfileName.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME).orEmpty()
         setContent {
             AppRoot(
                 factory = factory,
                 initialScreen = intent?.getStringExtra("screen") ?: "",
                 pendingProfileUrl = pendingProfileUrl,
-                onPendingProfileConsumed = { pendingProfileUrl.value = "" }
+                pendingProfileName = pendingProfileName,
+                onPendingProfileConsumed = {
+                    pendingProfileUrl.value = ""
+                    pendingProfileName.value = ""
+                }
             )
         }
     }
@@ -166,6 +173,7 @@ fun AppRoot(
     factory: AppViewModelFactory,
     initialScreen: String = "",
     pendingProfileUrl: androidx.compose.runtime.State<String> = mutableStateOf(""),
+    pendingProfileName: androidx.compose.runtime.State<String> = mutableStateOf(""),
     onPendingProfileConsumed: () -> Unit = {}
 ) {
     val homeVm: HomeViewModel = viewModel(factory = factory)
@@ -467,6 +475,7 @@ fun AppRoot(
                     AddProfileDialog(
                         vm = subsVm,
                         initialText = pendingProfileUrl.value,
+                        initialName = pendingProfileName.value,
                         onDismiss = {
                             showAdd = false
                             onPendingProfileConsumed()

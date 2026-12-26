@@ -248,7 +248,7 @@ fun HomeScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = "当前节点",
+                            text = if (state.coreRunning) "当前节点" else "预选节点",
                             style = MaterialTheme.typography.labelSmall,
                             color = cs.onSurfaceVariant
                         )
@@ -299,7 +299,7 @@ fun HomeScreen(
             ) {
                 Button(
                     onClick = { if (speedTest.running) vm.cancelSpeedTest() else vm.speedTestAll() },
-                    enabled = state.coreRunning || speedTest.running,
+                    enabled = state.coreRunning || (state.rootOk && proxies.groups.isNotEmpty()) || speedTest.running,
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp),

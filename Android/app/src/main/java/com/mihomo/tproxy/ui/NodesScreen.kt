@@ -114,7 +114,8 @@ fun NodesScreen(vm: NodesViewModel) {
             Column(Modifier.weight(1f)) {
                 Text("节点", style = MaterialTheme.typography.headlineMedium, color = cs.onSurface)
                 Text(
-                    "${proxies.nodes.size} 个节点 · ${groups.size} 个策略组",
+                    "${proxies.nodes.size} 个节点 · ${groups.size} 个策略组" +
+                        if (!core.coreRunning && groups.isNotEmpty()) " · 离线预选" else "",
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = cs.onSurfaceVariant
                 )
@@ -124,7 +125,7 @@ fun NodesScreen(vm: NodesViewModel) {
                     if (speedTest.running) vm.cancelSpeedTest()
                     else group?.let { vm.speedTestGroup(it.name) }
                 },
-                enabled = (core.coreRunning && group != null) || speedTest.running,
+                enabled = ((core.coreRunning || core.rootOk) && group != null) || speedTest.running,
                 shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
             ) {
@@ -298,7 +299,7 @@ fun NodesScreen(vm: NodesViewModel) {
                         info = info,
                         selected = selected,
                         testing = name in testingNodes,
-                        onTestDelay = if (info != null && core.coreRunning) {
+                        onTestDelay = if (info != null && (core.coreRunning || core.rootOk)) {
                             {
                                 view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                                 vm.testSingleNode(name)

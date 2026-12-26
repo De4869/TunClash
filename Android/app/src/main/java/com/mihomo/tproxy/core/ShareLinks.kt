@@ -5,8 +5,8 @@ import java.net.URLDecoder
 import java.util.Base64
 
 /**
- * Converts vmess / vless / trojan / ss / hysteria2 / tuic / anytls / socks5 share links into
- * Clash (mihomo) proxy YAML blocks, so every airport link actually works.
+ * Converts vmess / vless / trojan / ss / hysteria2 / tuic / anytls / wireguard / naive / socks5
+ * share links into Clash (mihomo) proxy YAML blocks, so every airport link actually works.
  */
 object ShareLinks {
 
@@ -17,6 +17,8 @@ object ShareLinks {
         s.startsWith("vmess://") || s.startsWith("vless://") || s.startsWith("trojan://") ||
             s.startsWith("ss://") || s.startsWith("hysteria2://") || s.startsWith("hy2://") ||
             s.startsWith("tuic://") || s.startsWith("hysteria://") || s.startsWith("anytls://") ||
+            s.startsWith("wireguard://") || s.startsWith("wg://") ||
+            s.startsWith("naive+https://") || s.startsWith("naive+quic://") || s.startsWith("naive://") ||
             s.startsWith("socks5://") || s.startsWith("socks5h://") || s.startsWith("socks://")
 
     /** Some airports hand out a base64 blob of share links. Unwrap it. */
@@ -73,6 +75,11 @@ object ShareLinks {
             line.startsWith("hysteria://") -> hysteria(line.removePrefix("hysteria://"))
             line.startsWith("tuic://") -> tuic(line.removePrefix("tuic://"))
             line.startsWith("anytls://") -> anytls(line.removePrefix("anytls://"))
+            line.startsWith("wireguard://") -> wireguard(line.removePrefix("wireguard://"))
+            line.startsWith("wg://") -> wireguard(line.removePrefix("wg://"))
+            line.startsWith("naive+https://") -> naive(line.removePrefix("naive+https://"))
+            line.startsWith("naive+quic://") -> naive(line.removePrefix("naive+quic://"))
+            line.startsWith("naive://") -> naive(line.removePrefix("naive://"))
             line.startsWith("socks5h://") -> socks5(line.removePrefix("socks5h://"))
             line.startsWith("socks5://") -> socks5(line.removePrefix("socks5://"))
             line.startsWith("socks://") -> socks5(line.removePrefix("socks://"))
@@ -115,13 +122,26 @@ object ShareLinks {
             val sni = json.optString("sni").ifBlank { json.optString("host") }.ifBlank { host }
             extra += "servername: " + Yaml.quote(sni)
         }
-        when (net) {
+        when (net.lowercase()) {
             "ws" -> {
                 extra += "network: ws"
                 val path = json.optString("path").ifBlank { "/" }
                 val h = json.optString("host")
                 extra += "ws-opts:"
                 extra += "  path: " + Yaml.quote(path)
+                if (h.isNotBlank()) {
+                    extra += "  headers:"
+                    extra += "    Host: " + Yaml.quote(h)
+                }
+            }
+            "httpupgrade" -> {
+                extra += "network: ws"
+                val path = json.optString("path").ifBlank { "/" }
+                val h = json.optString("host")
+                extra += "ws-opts:"
+                extra += "  path: " + Yaml.quote(path)
+                extra += "  v2ray-http-upgrade: true"
+                extra += "  v2ray-http-upgrade-fast-open: true"
                 if (h.isNotBlank()) {
                     extra += "  headers:"
                     extra += "    Host: " + Yaml.quote(h)
@@ -166,11 +186,23 @@ object ShareLinks {
                 extra += "  short-id: " + Yaml.quote(q(query, "sid"))
             }
         }
-        when (net) {
+        when (net.lowercase()) {
             "ws" -> {
                 extra += "network: ws"
                 extra += "ws-opts:"
                 extra += "  path: " + Yaml.quote(q(query, "path").ifBlank { "/" })
+                val h = q(query, "host")
+                if (h.isNotBlank()) {
+                    extra += "  headers:"
+                    extra += "    Host: " + Yaml.quote(h)
+                }
+            }
+            "httpupgrade" -> {
+                extra += "network: ws"
+                extra += "ws-opts:"
+                extra += "  path: " + Yaml.quote(q(query, "path").ifBlank { "/" })
+                extra += "  v2ray-http-upgrade: true"
+                extra += "  v2ray-http-upgrade-fast-open: true"
                 val h = q(query, "host")
                 if (h.isNotBlank()) {
                     extra += "  headers:"
@@ -204,11 +236,23 @@ object ShareLinks {
         extra += "udp: true"
         extra += "sni: " + Yaml.quote(sni)
         if (q(query, "allowInsecure") == "1" || q(query, "insecure") == "1") extra += "skip-cert-verify: true"
-        when (net) {
+        when (net.lowercase()) {
             "ws" -> {
                 extra += "network: ws"
                 extra += "ws-opts:"
                 extra += "  path: " + Yaml.quote(q(query, "path").ifBlank { "/" })
+                val h = q(query, "host")
+                if (h.isNotBlank()) {
+                    extra += "  headers:"
+                    extra += "    Host: " + Yaml.quote(h)
+                }
+            }
+            "httpupgrade" -> {
+                extra += "network: ws"
+                extra += "ws-opts:"
+                extra += "  path: " + Yaml.quote(q(query, "path").ifBlank { "/" })
+                extra += "  v2ray-http-upgrade: true"
+                extra += "  v2ray-http-upgrade-fast-open: true"
                 val h = q(query, "host")
                 if (h.isNotBlank()) {
                     extra += "  headers:"
@@ -316,6 +360,12 @@ object ShareLinks {
         if (up.isNotBlank()) extra += "up: " + Yaml.quote(up)
         val down = q(query, "down")
         if (down.isNotBlank()) extra += "down: " + Yaml.quote(down)
+        val mport = q(query, "mport").ifBlank { q(query, "ports") }
+            .replace(" ", "")
+            .takeIf { it.matches(Regex("[0-9,-]+")) }
+        if (!mport.isNullOrBlank()) extra += "ports: " + Yaml.quote(mport)
+        val hopInterval = q(query, "hop-interval").ifBlank { q(query, "hopInterval") }.toIntOrNull()
+        if (hopInterval != null && hopInterval > 0) extra += "hop-interval: $hopInterval"
         return sb(frag.ifBlank { host }, "hysteria2", host, port, extra)
     }
 
@@ -399,6 +449,74 @@ object ShareLinks {
         q(query, "idle-session-timeout").toIntOrNull()?.let { extra += "idle-session-timeout: $it" }
         q(query, "min-idle-session").toIntOrNull()?.let { extra += "min-idle-session: $it" }
         return sb(frag.ifBlank { host }, "anytls", host, port, extra)
+    }
+
+    private fun splitHostPort(hostport: String, defaultPort: Int): Pair<String, Int>? {
+        val clean = hostport.substringBefore('/').substringBefore('?')
+        return if (clean.startsWith("[")) {
+            val close = clean.indexOf(']')
+            if (close < 0) return null
+            val h = clean.substring(1, close).trim()
+            val p = clean.substring(close + 1).removePrefix(":").toIntOrNull() ?: defaultPort
+            h to p
+        } else if (clean.contains(':')) {
+            clean.substringBeforeLast(':').trim() to (clean.substringAfterLast(':').toIntOrNull() ?: defaultPort)
+        } else {
+            clean.trim() to defaultPort
+        }
+    }
+
+    private fun wireguard(rest: String): String? {
+        val (body, frag) = nameAndFragment(rest)
+        val at = body.lastIndexOf('@')
+        if (at < 0) return null
+        val privateKey = URLDecoder.decode(body.substring(0, at), "UTF-8").trim()
+        val (host, port) = splitHostPort(body.substring(at + 1), 51820) ?: return null
+        if (host.isBlank() || privateKey.isBlank()) return null
+        val query = "https://x/?" + body.substringAfter('?', "")
+        val publicKey = q(query, "publickey").ifBlank {
+            q(query, "publicKey").ifBlank { q(query, "peer-public-key") }
+        }.trim()
+        if (publicKey.isBlank()) return null
+        val extra = mutableListOf<String>()
+        extra += "private-key: " + Yaml.quote(privateKey)
+        extra += "public-key: " + Yaml.quote(publicKey)
+        val psk = q(query, "presharedkey").ifBlank {
+            q(query, "psk").ifBlank { q(query, "pre-shared-key") }
+        }.trim()
+        if (psk.isNotBlank()) extra += "pre-shared-key: " + Yaml.quote(psk)
+        val addrs = q(query, "address").ifBlank { q(query, "ip") }
+            .split(',').map { it.trim().substringBefore('/') }.filter { it.isNotBlank() }
+        val ipv4 = addrs.firstOrNull { !it.contains(':') } ?: "172.16.0.2"
+        val ipv6 = addrs.firstOrNull { it.contains(':') }
+        extra += "ip: " + Yaml.quote(ipv4)
+        if (!ipv6.isNullOrBlank()) extra += "ipv6: " + Yaml.quote(ipv6)
+        q(query, "mtu").toIntOrNull()?.takeIf { it in 576..9000 }?.let { extra += "mtu: $it" }
+        val reserved = q(query, "reserved").split(',').mapNotNull { it.trim().toIntOrNull() }
+        if (reserved.size == 3) extra += "reserved: [${reserved.joinToString(", ")}]"
+        extra += "udp: true"
+        return sb(frag.ifBlank { host }, "wireguard", host, port, extra)
+    }
+
+    private fun naive(rest: String): String? {
+        val (body, frag) = nameAndFragment(rest)
+        val at = body.lastIndexOf('@')
+        if (at < 0) return null
+        val cred = body.substring(0, at)
+        val username = URLDecoder.decode(cred.substringBefore(':'), "UTF-8")
+        val password = URLDecoder.decode(cred.substringAfter(':', ""), "UTF-8")
+        val (host, port) = splitHostPort(body.substring(at + 1), 443) ?: return null
+        if (host.isBlank()) return null
+        val query = "https://x/?" + body.substringAfter('?', "")
+        val extra = mutableListOf<String>()
+        if (username.isNotBlank()) extra += "username: " + Yaml.quote(username)
+        if (password.isNotBlank()) extra += "password: " + Yaml.quote(password)
+        val sni = q(query, "sni").ifBlank { q(query, "peer") }
+        if (sni.isNotBlank()) extra += "sni: " + Yaml.quote(sni)
+        val insecure = q(query, "insecure") == "1" || q(query, "allowInsecure") == "1" ||
+            q(query, "insecure").equals("true", true)
+        if (insecure) extra += "skip-cert-verify: true"
+        return sb(frag.ifBlank { host }, "naive", host, port, extra)
     }
 
     /**

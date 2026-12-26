@@ -67,6 +67,18 @@ class AutomationContractTest {
             AutomationRequest.InstallConfig(url),
             AutomationContract.parseDeepLink("tunclash://install-config?url=${encode(url)}")
         )
+        assertEquals(
+            AutomationRequest.InstallConfig(url, "My Airport"),
+            AutomationContract.parseDeepLink("tunclash://install-config?url=${encode(url)}&name=${encode("My Airport")}")
+        )
+        assertEquals(
+            AutomationRequest.InstallConfig(url),
+            AutomationContract.parseDeepLink("clash://install-config?url=${encode(url)}")
+        )
+        assertEquals(
+            AutomationRequest.InstallConfig(url, "主力订阅"),
+            AutomationContract.parseDeepLink("clash://install-config?url=${encode(url)}&name=${encode("主力订阅")}")
+        )
         val rejected = listOf(
             "file:///data/local/tmp/config",
             "content://other/config",
@@ -78,12 +90,31 @@ class AutomationContractTest {
         rejected.forEach { value ->
             val uri = "tunclash://install-config?url=${encode(value)}"
             assertNull(value, AutomationContract.parseDeepLink(uri))
+            assertNull(value, AutomationContract.parseDeepLink("clash://install-config?url=${encode(value)}"))
         }
         assertNull(
             AutomationContract.parseDeepLink(
                 "tunclash://install-config?url=https%3A%2F%2Fa.test&url=https%3A%2F%2Fb.test"
             )
         )
+        assertNull(
+            AutomationContract.parseDeepLink(
+                "clash://install-config?url=${encode(url)}&unexpected=1"
+            )
+        )
+    }
+
+    @Test
+    fun clashSchemeRejectsControlCommands() {
+        listOf(
+            "clash://start",
+            "clash://stop",
+            "clash://pause",
+            "clash://resume",
+            "clash://switch?mode=global"
+        ).forEach { uri ->
+            assertNull(uri, AutomationContract.parseDeepLink(uri))
+        }
     }
 
     private fun encode(value: String) = URLEncoder.encode(value, Charsets.UTF_8.name())

@@ -7,6 +7,8 @@
 -keep public class com.mihomo.tproxy.AutomationReceiver
 -keep public class com.mihomo.tproxy.QuickTileService
 -keep public class com.mihomo.tproxy.HandoffNotifyReceiver
+-keep public class com.mihomo.tproxy.SubAutoUpdateJobService
+-keep public class com.mihomo.tproxy.TunClashWidgetProvider
 
 # Keep ViewModels instantiated reflectively by ViewModelProvider
 -keep class * extends androidx.lifecycle.ViewModel {

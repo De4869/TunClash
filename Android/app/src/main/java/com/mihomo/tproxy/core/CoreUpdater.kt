@@ -14,10 +14,23 @@ object CoreUpdater {
 
     data class Release(val version: String, val url: String, val size: Long)
 
-    private fun open(url: String, useProxy: Boolean, timeout: Int): HttpURLConnection {
+    private val GEO_URLS = mapOf(
+        "geoip.metadb" to listOf(
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+            "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb"
+        ),
+        "geosite.dat" to listOf(
+            "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+            "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+            "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+        )
+    )
+
+    private fun open(url: String, useProxy: Boolean, timeout: Int, proxyPort: Int = 7890): HttpURLConnection {
         val u = URL(url)
         val c = (if (useProxy)
-            u.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 7890)))
+            u.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
         else u.openConnection()) as HttpURLConnection
         c.connectTimeout = timeout
         c.readTimeout = timeout
@@ -29,11 +42,11 @@ object CoreUpdater {
     data class AppRelease(val tag: String, val notes: String, val apkUrl: String)
 
     /** Reads the tag from the /releases/latest redirect (works even when the API is rate-limited). */
-    fun tagFromRedirect(repo: String, useProxy: Boolean): String? {
+    fun tagFromRedirect(repo: String, useProxy: Boolean, proxyPort: Int = 7890): String? {
         for (base in listOf("https://github.com/", "https://gh-proxy.com/https://github.com/")) {
             val url = base + repo + "/releases/latest"
             val loc = runCatching {
-                val c = open(url, useProxy, 12000)
+                val c = open(url, useProxy, 12000, proxyPort)
                 try {
                     c.instanceFollowRedirects = false
                     c.responseCode
@@ -49,14 +62,14 @@ object CoreUpdater {
     }
 
     /** Latest release of an arbitrary repo, including notes and the APK asset link. */
-    fun latestRelease(repo: String, useProxy: Boolean): AppRelease? {
+    fun latestRelease(repo: String, useProxy: Boolean, proxyPort: Int = 7890): AppRelease? {
         val apis = listOf(
             "https://api.github.com/repos/" + repo + "/releases/latest",
             "https://gh-proxy.com/https://api.github.com/repos/" + repo + "/releases/latest"
         )
         for (api in apis) {
             val body = runCatching {
-                val c = open(api, useProxy, 12000)
+                val c = open(api, useProxy, 12000, proxyPort)
                 try {
                     if (c.responseCode !in 200..299) null else c.inputStream.bufferedReader().readText()
                 } finally { c.disconnect() }
@@ -80,14 +93,14 @@ object CoreUpdater {
     }
 
     /** Latest release tag of an arbitrary repo (used by the app's own update check). */
-    fun latestTag(repo: String, useProxy: Boolean): String? {
+    fun latestTag(repo: String, useProxy: Boolean, proxyPort: Int = 7890): String? {
         val apis = listOf(
             "https://api.github.com/repos/" + repo + "/releases/latest",
             "https://gh-proxy.com/https://api.github.com/repos/" + repo + "/releases/latest"
         )
         for (api in apis) {
             val body = runCatching {
-                val c = open(api, useProxy, 12000)
+                val c = open(api, useProxy, 12000, proxyPort)
                 try {
                     if (c.responseCode !in 200..299) null else c.inputStream.bufferedReader().readText()
                 } finally { c.disconnect() }
@@ -98,14 +111,14 @@ object CoreUpdater {
         return null
     }
 
-    fun check(useProxy: Boolean): Release? {
+    fun check(useProxy: Boolean, proxyPort: Int = 7890): Release? {
         val apis = listOf(
             "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
             "https://gh-proxy.com/https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
         )
         for (api in apis) {
             val body = runCatching {
-                val c = open(api, useProxy, 12000)
+                val c = open(api, useProxy, 12000, proxyPort)
                 try {
                     if (c.responseCode !in 200..299) null else c.inputStream.bufferedReader().readText()
                 } finally { c.disconnect() }
@@ -129,10 +142,11 @@ object CoreUpdater {
         url: String,
         useProxy: Boolean,
         expectedSize: Long = 0L,
+        proxyPort: Int = 7890,
         onProgress: (Int) -> Unit
     ): ByteArray? {
         val out = ByteArrayOutputStream()
-        val ok = downloadInto(url, useProxy, expectedSize, onProgress) {
+        val ok = downloadInto(url, useProxy, expectedSize, proxyPort, onProgress) {
             out.reset()
             out
         }
@@ -145,10 +159,11 @@ object CoreUpdater {
         dest: File,
         useProxy: Boolean,
         expectedSize: Long = 0L,
+        proxyPort: Int = 7890,
         onProgress: (Int) -> Unit
     ): Boolean {
         dest.parentFile?.mkdirs()
-        val ok = downloadInto(url, useProxy, expectedSize, onProgress) {
+        val ok = downloadInto(url, useProxy, expectedSize, proxyPort, onProgress) {
             dest.delete()
             dest.outputStream()
         }
@@ -156,17 +171,80 @@ object CoreUpdater {
         return ok && dest.length() > 0L
     }
 
+    /** Downloads geoip.metadb or geosite.dat with mirror fallback and binary integrity sanity checks. */
+    fun downloadGeoAsset(
+        fileName: String,
+        dest: File,
+        useProxy: Boolean,
+        proxyPort: Int = 7890,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        val urls = GEO_URLS[fileName] ?: return false
+        dest.parentFile?.mkdirs()
+        val attempts = buildList {
+            if (useProxy) {
+                urls.forEach { add(it to true) }
+            }
+            urls.forEach { add(it to false) }
+        }
+        for ((candidate, viaProxy) in attempts) {
+            val ok = runCatching {
+                val c = open(candidate, viaProxy, 15000, proxyPort)
+                c.readTimeout = 35000
+                try {
+                    if (c.responseCode !in 200..299) return@runCatching false
+                    val total = c.contentLengthLong
+                    if (total in 0L..999_999L) return@runCatching false
+                    dest.delete()
+                    dest.outputStream().use { out ->
+                        c.inputStream.use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var sum = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                if (sum == 0L) {
+                                    val head = String(buf, 0, minOf(read, 64), Charsets.UTF_8).trimStart()
+                                    if (head.startsWith("<")) {
+                                        throw java.io.IOException("返回了 HTML 页面")
+                                    }
+                                }
+                                sum += read
+                                if (total > 0L && sum > total) {
+                                    throw java.io.IOException("响应字节数超过声明大小")
+                                }
+                                out.write(buf, 0, read)
+                                if (total > 0L) onProgress((sum * 100 / total).toInt().coerceIn(0, 100))
+                            }
+                            if (sum < 1_000_000L || (total > 0L && sum != total)) {
+                                throw java.io.IOException("文件不完整")
+                            }
+                        }
+                    }
+                    true
+                } finally {
+                    c.disconnect()
+                }
+            }.getOrDefault(false)
+            if (ok && dest.length() >= 1_000_000L) return true
+            dest.delete()
+        }
+        return false
+    }
+
     private fun downloadInto(
         url: String,
         useProxy: Boolean,
         expectedSize: Long,
+        proxyPort: Int = 7890,
         onProgress: (Int) -> Unit,
         openTarget: () -> OutputStream
     ): Boolean {
         val candidates = listOf(url, "https://gh-proxy.com/" + url)
         for (candidate in candidates) {
             val ok = runCatching {
-                val c = open(candidate, useProxy, 20000)
+                val c = open(candidate, useProxy, 20000, proxyPort)
                 c.readTimeout = 30000
                 try {
                     if (c.responseCode !in 200..299) return@runCatching false

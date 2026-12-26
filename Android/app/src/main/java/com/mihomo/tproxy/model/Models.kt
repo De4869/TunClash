@@ -59,6 +59,9 @@ data class ProxySettings(
     val nonWifiMode: String = "",             // "" (legacy proxyOnNonWifi) | rule | global | direct
     val customRulesTop: String = "",
     val customRulesBottom: String = "",
+    val allowLan: Boolean = false,
+    val mixedPort: Int = 7890,
+    val controllerPort: Int = 9090,
     val bootStart: Boolean = false,
     val secret: String = "mihomo-tproxy"
 )

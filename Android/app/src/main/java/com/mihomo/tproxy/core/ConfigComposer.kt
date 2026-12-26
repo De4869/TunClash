@@ -1,5 +1,7 @@
 package com.mihomo.tproxy.core
 
+import com.mihomo.tproxy.model.GroupInfo
+import com.mihomo.tproxy.model.NodeInfo
 import com.mihomo.tproxy.model.ProxySettings
 
 /**
@@ -91,6 +93,15 @@ object ConfigComposer {
     /** Unused Android UID written when whitelist is enabled with zero selected apps so unselected apps stay direct. */
     const val EMPTY_WHITELIST_UID = 99999
 
+    fun safeMixedPort(s: ProxySettings): Int =
+        if (s.mixedPort in 1024..65535 && s.mixedPort != 1053) s.mixedPort else 7890
+
+    fun safeControllerPort(s: ProxySettings): Int {
+        val mixed = safeMixedPort(s)
+        val raw = if (s.controllerPort in 1024..65535 && s.controllerPort != 1053) s.controllerPort else 9090
+        return if (raw == mixed) (if (mixed == 9090) 9091 else 9090) else raw
+    }
+
     /**
      * Pure-IP DoH + pure-IP UDP dual-channel domestic DNS:
      * - HTTPS/443 IP literals bypass 5G carrier UDP 53 drops/throttling with zero domain bootstrap
@@ -136,12 +147,14 @@ object ConfigComposer {
     private fun header(s: ProxySettings): String {
         val primary = primaryDns(s)
         val fallback = fallbackDns(s)
+        val mixedPort = safeMixedPort(s)
+        val ctrlPort = safeControllerPort(s)
         val b = StringBuilder()
         // Marker read by module/gen.sh: the WebUI must not silently drop App rules.
         b.append("# managed-by: tunclash-app\n")
-        b.append("mixed-port: 7890\n")
-        b.append("allow-lan: false\n")
-        b.append("bind-address: 127.0.0.1\n")
+        b.append("mixed-port: ").append(mixedPort).append("\n")
+        b.append("allow-lan: ").append(s.allowLan).append("\n")
+        b.append("bind-address: ").append(if (s.allowLan) "\"*\"" else "127.0.0.1").append("\n")
         val cfgMode = when (s.mode) {
             "global", "direct" -> s.mode
             else -> "rule"
@@ -162,7 +175,7 @@ object ConfigComposer {
         // Always resolve socket owner UID/process so active connections show real Android apps
         // even when per-app routing uses TUN uid lists instead of PROCESS-NAME rules.
         b.append("find-process-mode: always\n")
-        b.append("external-controller: 127.0.0.1:9090\n")
+        b.append("external-controller: 127.0.0.1:").append(ctrlPort).append("\n")
         b.append("secret: ").append(Yaml.quote(s.secret)).append("\n")
         b.append("geodata-mode: false\n")
         b.append("geo-auto-update: false\n")
@@ -696,4 +709,197 @@ object ConfigComposer {
 
     /** Extract just the display names, used for "整合前" previews. */
     fun nodeNames(raw: String): List<String> = nodesOf(ShareLinks.expand(raw)).map { it.name }
+
+    private fun normalizeGroupType(raw: String): String = when (raw.trim().lowercase()) {
+        "select", "selector" -> "Selector"
+        "url-test", "urltest" -> "URLTest"
+        "fallback" -> "Fallback"
+        "load-balance", "loadbalance" -> "LoadBalance"
+        "relay" -> "Relay"
+        else -> raw.trim().ifBlank { "Selector" }
+    }
+
+    /**
+     * Parses a composed Clash YAML offline (without a running core) into UI groups & nodes,
+     * applying any saved [overrides] so users can preview and pre-select nodes before starting.
+     */
+    fun offlineSnapshot(
+        yaml: String,
+        overrides: Map<String, String> = emptyMap()
+    ): Pair<List<GroupInfo>, List<NodeInfo>> {
+        val clean = yaml.removePrefix("\uFEFF")
+        val nodes = Yaml.proxyBlocks(clean).mapNotNull { block ->
+            val name = Yaml.field(block, "name").ifBlank { return@mapNotNull null }
+            val type = Yaml.field(block, "type").ifBlank { "proxy" }
+            val udpRaw = Yaml.field(block, "udp")
+            val udp = udpRaw.equals("true", ignoreCase = true) ||
+                type.equals("hysteria2", true) || type.equals("tuic", true) || type.equals("wireguard", true)
+            NodeInfo(name = name, type = type, delay = 0, alive = true, udp = udp)
+        }
+        val groups = parseProxyGroups(clean, overrides)
+        val order = { g: GroupInfo ->
+            when {
+                g.name == TARGET -> 0
+                g.name == "GLOBAL" -> 9
+                g.type == "Selector" -> 1
+                g.name == AUTO -> 2
+                else -> 3
+            }
+        }
+        return groups.sortedBy(order) to nodes
+    }
+
+    private fun parseProxyGroups(yaml: String, overrides: Map<String, String>): List<GroupInfo> {
+        val lines = yaml.lines()
+        val start = lines.indexOfFirst { it.matches(Regex("""^proxy-groups:\s*(?:#.*)?$""")) }
+        if (start < 0) return emptyList()
+        var end = lines.size
+        for (i in start + 1 until lines.size) {
+            val l = lines[i]
+            if (l.isNotBlank() && !l.startsWith(" ") && !l.startsWith("\t") && !l.startsWith("#")) {
+                end = i
+                break
+            }
+        }
+        val body = lines.subList(start + 1, end)
+        val groups = mutableListOf<GroupInfo>()
+        var itemIndent = -1
+        var curName = ""
+        var curType = "Selector"
+        var curMembers = mutableListOf<String>()
+        var inProxiesList = false
+        var proxiesKeyIndent = -1
+
+        fun flush() {
+            if (curName.isBlank()) return
+            val members = curMembers.filter { it.isNotBlank() }
+            val preferred = overrides[curName]?.takeIf { it in members }
+            val now = preferred ?: members.firstOrNull().orEmpty()
+            groups += GroupInfo(
+                name = curName,
+                type = normalizeGroupType(curType),
+                now = now,
+                nodes = members
+            )
+            curName = ""
+            curType = "Selector"
+            curMembers = mutableListOf()
+            inProxiesList = false
+            proxiesKeyIndent = -1
+        }
+
+        fun splitFlowArray(raw: String): List<String> {
+            val inner = raw.trim().removePrefix("[").removeSuffix("]")
+            if (inner.isBlank()) return emptyList()
+            val items = mutableListOf<String>()
+            val cur = StringBuilder()
+            var quote = ' '
+            for (c in inner) {
+                if (quote != ' ') {
+                    if (c == quote) quote = ' ' else cur.append(c)
+                } else when (c) {
+                    '\'', '"' -> quote = c
+                    ',' -> {
+                        val s = Yaml.unquote(cur.toString())
+                        if (s.isNotBlank()) items += s
+                        cur.setLength(0)
+                    }
+                    else -> cur.append(c)
+                }
+            }
+            val tail = Yaml.unquote(cur.toString())
+            if (tail.isNotBlank()) items += tail
+            return items
+        }
+
+        for (rawLine in body) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = rawLine.indexOfFirst { it != ' ' && it != '\t' }.coerceAtLeast(0)
+            if (itemIndent < 0 && trimmed.startsWith("-")) {
+                itemIndent = indent
+            }
+            if (indent == itemIndent && trimmed.startsWith("-")) {
+                flush()
+                val afterDash = trimmed.removePrefix("-").trim()
+                if (afterDash.startsWith("{")) {
+                    // Single-line flow style group: - { name: ..., type: ..., proxies: [...] }
+                    val nm = Regex("""name:\s*('[^']*'|"[^"]*"|[^,}]+)""").find(afterDash)?.groupValues?.get(1)
+                    val tp = Regex("""type:\s*('[^']*'|"[^"]*"|[^,}]+)""").find(afterDash)?.groupValues?.get(1)
+                    val pr = Regex("""proxies:\s*(\[[^\]]*])""").find(afterDash)?.groupValues?.get(1)
+                    curName = nm?.let { Yaml.unquote(it) }.orEmpty()
+                    curType = tp?.let { Yaml.unquote(it) }.orEmpty()
+                    if (pr != null) curMembers.addAll(splitFlowArray(pr))
+                    flush()
+                    continue
+                }
+                if (afterDash.startsWith("name:")) {
+                    curName = Yaml.unquote(afterDash.removePrefix("name:").substringBefore(" #").trim())
+                }
+                continue
+            }
+            if (inProxiesList) {
+                if (indent > proxiesKeyIndent && trimmed.startsWith("-")) {
+                    val v = Yaml.unquote(trimmed.removePrefix("-").substringBefore(" #").trim())
+                    if (v.isNotBlank()) curMembers += v
+                    continue
+                } else if (indent <= proxiesKeyIndent) {
+                    inProxiesList = false
+                }
+            }
+            when {
+                trimmed.startsWith("name:") -> {
+                    curName = Yaml.unquote(trimmed.removePrefix("name:").substringBefore(" #").trim())
+                }
+                trimmed.startsWith("type:") -> {
+                    curType = Yaml.unquote(trimmed.removePrefix("type:").substringBefore(" #").trim())
+                }
+                trimmed.startsWith("proxies:") -> {
+                    val rest = trimmed.removePrefix("proxies:").substringBefore(" #").trim()
+                    if (rest.startsWith("[")) {
+                        curMembers.addAll(splitFlowArray(rest))
+                        inProxiesList = false
+                    } else {
+                        inProxiesList = true
+                        proxiesKeyIndent = indent
+                    }
+                }
+            }
+        }
+        flush()
+        return groups
+    }
+
+    /**
+     * Converts a runnable config YAML into a minimal zero-TUN, loopback-only ephemeral probe
+     * configuration for testing node latency while the main proxy core is stopped.
+     */
+    fun toProbeConfig(
+        yaml: String,
+        controllerPort: Int,
+        mixedPort: Int,
+        secret: String,
+        uplinkInterface: String = ""
+    ): String {
+        val stripped = tameEagerProbes(Yaml.stripManaged(yaml).trim())
+        val b = StringBuilder()
+        b.append("mixed-port: ").append(mixedPort).append("\n")
+        b.append("allow-lan: false\n")
+        b.append("bind-address: 127.0.0.1\n")
+        b.append("mode: rule\n")
+        b.append("log-level: silent\n")
+        b.append("ipv6: false\n")
+        b.append("unified-delay: true\n")
+        b.append("tcp-concurrent: true\n")
+        b.append("find-process-mode: off\n")
+        b.append("external-controller: 127.0.0.1:").append(controllerPort).append("\n")
+        b.append("secret: ").append(Yaml.quote(secret)).append("\n")
+        if (uplinkInterface.isNotBlank() && NetworkRecovery.isPhysicalUplink(uplinkInterface)) {
+            b.append("interface-name: ").append(Yaml.quote(uplinkInterface)).append("\n")
+        }
+        b.append("tun:\n  enable: false\n")
+        b.append("dns:\n  enable: false\n\n")
+        b.append(stripped).append("\n")
+        return b.toString()
+    }
 }

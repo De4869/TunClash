@@ -88,11 +88,11 @@ class SubsViewModel(
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
-    fun addProfile(raw: String, done: (Boolean, String) -> Unit = { _, _ -> }) {
+    fun addProfile(raw: String, customName: String = "", done: (Boolean, String) -> Unit = { _, _ -> }) {
         viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
             try {
-                val r = profileRepo.addProfile(raw)
+                val r = profileRepo.addProfile(raw, customName = customName)
                 if (r.isFailure) {
                     val msg = r.exceptionOrNull()?.message ?: "添加失败"
                     coreRepo.emitMessage(msg)
@@ -101,6 +101,8 @@ class SubsViewModel(
                     val p = r.getOrThrow()
                     if (settingsRepo.activeId.value.isBlank()) {
                         coreRepo.activateProfile(p.id)
+                    } else if (!coreRepo.coreState.value.coreRunning) {
+                        coreRepo.refreshOfflineProxies()
                     }
                     coreRepo.emitMessage("已添加: ${p.name} · ${p.nodeCount} 节点")
                     launch(Dispatchers.Main) { done(true, p.name) }
@@ -110,6 +112,48 @@ class SubsViewModel(
             }
         }
     }
+
+    fun editProfile(
+        id: String,
+        newName: String,
+        newPayload: String,
+        done: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _busy.value = true
+            try {
+                val previousProfiles = settingsRepo.profiles.value
+                val r = profileRepo.editProfile(id, newName, newPayload)
+                if (r.isFailure) {
+                    val msg = r.exceptionOrNull()?.message ?: "保存失败"
+                    coreRepo.emitMessage(msg)
+                    launch(Dispatchers.Main) { done(false, msg) }
+                } else {
+                    val (updated, contentChanged) = r.getOrThrow()
+                    val active = settingsRepo.activeId.value
+                    val activeProfile = settingsRepo.profile(active)
+                    val affectsActive = contentChanged && (active == id || activeProfile?.isMerge == true)
+                    if (affectsActive) {
+                        val saved = coreRepo.applySettingsSuspend(settingsRepo.settings.value)
+                        if (!saved) {
+                            settingsRepo.replaceProfiles(previousProfiles)
+                            coreRepo.emitMessage("修改后的配置未通过校验，已恢复原订阅")
+                            launch(Dispatchers.Main) { done(false, "校验失败") }
+                            return@launch
+                        }
+                    } else if (!coreRepo.coreState.value.coreRunning) {
+                        coreRepo.refreshOfflineProxies()
+                    }
+                    coreRepo.emitMessage("已保存: ${updated.name}")
+                    launch(Dispatchers.Main) { done(true, updated.name) }
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun emitMessage(msg: String) = coreRepo.emitMessage(msg)
 
     fun updateProfile(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -185,6 +229,7 @@ class SubsViewModel(
     fun deleteProfile(id: String) {
         profileRepo.deleteProfile(id)
         if (settingsRepo.activeId.value.isBlank()) coreRepo.stopCore()
+        else if (!coreRepo.coreState.value.coreRunning) coreRepo.refreshOfflineProxies()
     }
 }
 
@@ -240,6 +285,16 @@ class SettingsViewModel(
     }
     fun checkCoreUpdate() = coreRepo.checkCoreUpdate()
     fun updateCore() = coreRepo.updateCore()
+    fun refreshGeoSummary() = coreRepo.refreshGeoSummary()
+    fun updateGeoDatabases() = coreRepo.updateGeoDatabases()
+    fun lanIpv4Address(): String = coreRepo.lanIpv4Address()
+    fun exportBackup(includeProfiles: Boolean, password: String): String =
+        coreRepo.exportBackup(includeProfiles, password)
+    fun importBackup(rawJson: String, password: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        coreRepo.importBackup(rawJson, password) { ok, msg ->
+            viewModelScope.launch(Dispatchers.Main) { onDone(ok, msg) }
+        }
+    }
     fun checkAppUpdate() = coreRepo.checkAppUpdate()
     fun refreshDiagnostics() = coreRepo.refreshDiagnostics()
     fun emitMessage(msg: String) = coreRepo.emitMessage(msg)

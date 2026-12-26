@@ -20,11 +20,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -38,8 +40,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.mihomo.tproxy.model.Profile
 import com.mihomo.tproxy.model.ProxySettings
 import com.mihomo.tproxy.vm.SettingsViewModel
 import com.mihomo.tproxy.vm.SubsViewModel
@@ -48,7 +53,13 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun AddProfileDialog(vm: SubsViewModel, onDismiss: () -> Unit, initialText: String = "") {
+fun AddProfileDialog(
+    vm: SubsViewModel,
+    onDismiss: () -> Unit,
+    initialText: String = "",
+    initialName: String = ""
+) {
+    var name by remember(initialName) { mutableStateOf(initialName) }
     var text by remember(initialText) { mutableStateOf(initialText) }
     var loading by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
@@ -59,11 +70,20 @@ fun AddProfileDialog(vm: SubsViewModel, onDismiss: () -> Unit, initialText: Stri
         text = {
             Column {
                 Text(
-                    "支持 Clash 订阅链接、vmess / vless / trojan / ss / hysteria2 / tuic / anytls / socks5 分享链接（可多行粘贴）",
+                    "支持 Clash 订阅链接、vmess / vless / trojan / ss / hysteria2 / tuic / anytls / wireguard / naive / socks5 分享链接（可多行粘贴）",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    placeholder = { Text("备注名（可选，留空自动识别）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
@@ -88,7 +108,7 @@ fun AddProfileDialog(vm: SubsViewModel, onDismiss: () -> Unit, initialText: Stri
                 enabled = !loading && text.isNotBlank(),
                 onClick = {
                     loading = true
-                    vm.addProfile(text) { ok, _ ->
+                    vm.addProfile(text, customName = name) { ok, _ ->
                         loading = false
                         if (ok) onDismiss()
                     }
@@ -97,6 +117,101 @@ fun AddProfileDialog(vm: SubsViewModel, onDismiss: () -> Unit, initialText: Stri
         },
         dismissButton = {
             TextButton(enabled = !loading, onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+fun EditProfileDialog(profile: Profile, vm: SubsViewModel, onDismiss: () -> Unit) {
+    var name by remember(profile.id) { mutableStateOf(profile.name) }
+    var payload by remember(profile.id) {
+        mutableStateOf(if (profile.kind == "url") profile.url else profile.content)
+    }
+    var saving by remember { mutableStateOf(false) }
+    val cs = MaterialTheme.colorScheme
+    val clipboard = LocalClipboardManager.current
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("编辑订阅 / 配置") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!profile.isMerge) {
+                    Spacer(Modifier.height(10.dp))
+                    if (profile.kind == "url") {
+                        OutlinedTextField(
+                            value = payload,
+                            onValueChange = { payload = it },
+                            label = { Text("订阅链接") },
+                            minLines = 2,
+                            maxLines = 4,
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(payload.trim()))
+                                        vm.emitMessage("已复制订阅链接")
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.ContentCopy,
+                                        contentDescription = "复制订阅链接",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "修改链接后将自动拉取并校验新订阅；仅改名称时即时保存",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = payload,
+                            onValueChange = { payload = it },
+                            label = { Text("节点或 Clash 配置内容") },
+                            minLines = 5,
+                            maxLines = 10,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                if (saving) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ExpressiveLoadingIndicator(modifier = Modifier.size(18.dp), color = cs.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在保存并校验…", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !saving && name.isNotBlank() && (profile.isMerge || payload.isNotBlank()),
+                onClick = {
+                    saving = true
+                    vm.editProfile(profile.id, name, payload) { ok, _ ->
+                        saving = false
+                        if (ok) onDismiss()
+                    }
+                }
+            ) { Text(if (saving) "保存中" else "保存") }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") }
         }
     )
 }

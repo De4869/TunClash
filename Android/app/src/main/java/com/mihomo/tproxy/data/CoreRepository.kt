@@ -5,8 +5,10 @@ import com.mihomo.tproxy.BuildConfig
 import com.mihomo.tproxy.HandoffNotifier
 import com.mihomo.tproxy.HandoffOverlay
 import com.mihomo.tproxy.SubAutoUpdateScheduler
+import com.mihomo.tproxy.TunClashWidgetProvider
 import com.mihomo.tproxy.core.AppInventory
 import com.mihomo.tproxy.core.BackgroundKeepAlive
+import com.mihomo.tproxy.core.BackupManager
 import com.mihomo.tproxy.core.ConfigComposer
 import com.mihomo.tproxy.core.CoreManager
 import com.mihomo.tproxy.core.CoreUpdater
@@ -57,7 +59,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -73,9 +77,53 @@ class CoreRepository(
     private val settingsRepo: SettingsRepository,
     private val profileRepo: ProfileRepository,
     val core: CoreManager = CoreManager(app),
-    val api: MihomoApi = MihomoApi(settingsRepo.secret)
+    val api: MihomoApi = MihomoApi(
+        settingsRepo.secret,
+        ConfigComposer.safeControllerPort(settingsRepo.settings.value)
+    )
 ) {
     val appContext: android.content.Context get() = app
+
+    fun currentMixedPort(): Int = ConfigComposer.safeMixedPort(settingsRepo.settings.value)
+
+    fun currentControllerPort(): Int = ConfigComposer.safeControllerPort(settingsRepo.settings.value)
+
+    fun activeProxyPortOrNull(): Int? = if (_coreState.value.connected) currentMixedPort() else null
+
+    /** Best-effort LAN IPv4 address for displaying the HTTP/SOCKS5 mixed-port endpoint. */
+    fun lanIpv4Address(): String = runCatching {
+        var fallback = ""
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching ""
+        while (ifaces.hasMoreElements()) {
+            val nif = ifaces.nextElement()
+            if (!nif.isUp || nif.isLoopback) continue
+            val name = nif.name.orEmpty()
+            if (name.startsWith("mihomo") || name.startsWith("tun") || name.startsWith("dummy")) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr !is Inet4Address || addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                val host = addr.hostAddress.orEmpty()
+                if (host.startsWith("198.18.") || host.startsWith("127.")) continue
+                if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("swlan")) {
+                    return@runCatching host
+                }
+                if (fallback.isBlank()) fallback = host
+            }
+        }
+        fallback
+    }.getOrDefault("")
+
+    fun activeNodeSummary(): Triple<String, String, Int> {
+        val groups = _proxiesState.value.groups
+        val leaf = resolveActiveLeafNode(groups)
+        val delayMs = _proxiesState.value.nodes.firstOrNull { it.name == leaf }?.delay ?: 0
+        return Triple(_coreState.value.mode, leaf, delayMs)
+    }
+
+    private fun notifyWidget() {
+        runCatching { TunClashWidgetProvider.requestUpdate(app) }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -346,12 +394,15 @@ class CoreRepository(
         if (!ensureInstalled()) return
         refreshInstalledVersion()
         val bootSettings = settingsRepo.settings.value
+        api.port = ConfigComposer.safeControllerPort(bootSettings)
         core.syncNotifyFlag(bootSettings.notifyNetworkSwitch || bootSettings.overlayNetworkSwitch)
         core.syncAutoFailoverFlag(bootSettings.autoFailover)
         core.syncSubUpdateHours(bootSettings.subUpdateHours)
         core.syncTetherMode(bootSettings.tetherMode, applyNow = core.status())
         SubAutoUpdateScheduler.sync(app, bootSettings.subUpdateHours)
+        refreshGeoSummary()
         refreshStatus()
+        if (!_coreState.value.coreRunning) refreshOfflineProxies()
         if (isForeground) {
             startStreams()
             startPolling()
@@ -725,6 +776,7 @@ class CoreRepository(
     }
 
     fun refreshStatus(light: Boolean = false) {
+        api.port = currentControllerPort()
         val apiVersion = api.version()
         val running = apiVersion != null || core.status()
         val liveVersion = apiVersion ?: (if (running) api.version().orEmpty() else "")
@@ -779,6 +831,7 @@ class CoreRepository(
             _trafficState.update { it.copy(upSpeed = 0L, downSpeed = 0L) }
             _connectionsState.value = ConnectionsUiState()
         }
+        val prevCore = _coreState.value
         _coreState.update {
             it.copy(
                 coreRunning = running,
@@ -792,6 +845,11 @@ class CoreRepository(
         if (!light && running) {
             refreshProxies()
             refreshConnections()
+        } else if (!running && _proxiesState.value.groups.isEmpty()) {
+            refreshOfflineProxies()
+        }
+        if (prevCore.coreRunning != running || prevCore.paused != paused || prevCore.mode != effectiveMode) {
+            notifyWidget()
         }
     }
 
@@ -955,23 +1013,52 @@ class CoreRepository(
 
     /** Must be called while holding [engineMutex]. */
     private suspend fun startEngineLocked(): Boolean {
+        // Ensure any offline ephemeral probe core has stopped before starting the main core.
+        speedTestJob?.let { job ->
+            if (job.isActive) {
+                job.cancel()
+                runCatching { job.join() }
+            }
+        }
+        speedTestJob = null
+        if (_speedTestState.value.running) _speedTestState.value = SpeedTestState()
+
         if (api.version() == null && !core.status()) {
-            core.checkPortConflict()?.let { conflict ->
+            var s = settingsRepo.settings.value
+            val mixed = ConfigComposer.safeMixedPort(s)
+            var ctrl = ConfigComposer.safeControllerPort(s)
+            var conflict = core.checkPortConflict(mixed, ctrl)
+            if (conflict != null && conflict.startsWith("$ctrl ")) {
+                val alt = core.findFreeLoopbackPort(
+                    preferred = ctrl + 1,
+                    exclude = setOf(mixed),
+                    range = 9090..9099
+                )
+                if (alt != null) {
+                    s = s.copy(controllerPort = alt)
+                    settingsRepo.updateSettings(s)
+                    ctrl = alt
+                    emitMessage("控制端口被占用，已自动切换至 $alt")
+                    conflict = core.checkPortConflict(mixed, ctrl)
+                }
+            }
+            api.port = ctrl
+            if (conflict != null) {
                 emitMessage("启动失败：端口 $conflict 已被其他应用占用，请先关闭其他代理软件")
                 loadPersistedLogsNow()
                 return false
             }
             val yaml = profileRepo.composeActive(::resolveUids)
             if (!writeValidated(yaml)) return false
-            core.syncTetherMode(settingsRepo.settings.value.tetherMode, applyNow = false)
+            core.syncTetherMode(s.tetherMode, applyNow = false)
             val r = core.start()
             if (!r.ok) {
-                val conflict = r.out.lineSequence()
+                val portConflict = r.out.lineSequence()
                     .firstOrNull { it.startsWith("port_conflict:") }
                     ?.removePrefix("port_conflict:")
                     ?.trim()
-                if (!conflict.isNullOrBlank()) {
-                    emitMessage("启动失败：端口 $conflict 已被其他应用占用，请先关闭其他代理软件")
+                if (!portConflict.isNullOrBlank()) {
+                    emitMessage("启动失败：端口 $portConflict 已被其他应用占用，请先关闭其他代理软件")
                 } else {
                     emitMessage("启动失败: " + r.message)
                 }
@@ -1006,6 +1093,19 @@ class CoreRepository(
             _coreState.update { it.copy(startedAt = System.currentTimeMillis(), paused = false, mode = mode) }
             if (isForeground) startStreams()
             refreshProxies()
+            val pendingSelections = settingsRepo.offlineSelections.value
+            if (pendingSelections.isNotEmpty()) {
+                var appliedAny = false
+                pendingSelections.forEach { (grp, node) ->
+                    if (api.select(grp, node)) appliedAny = true
+                }
+                settingsRepo.clearOfflineSelections()
+                if (appliedAny) {
+                    delay(120)
+                    refreshProxies()
+                }
+            }
+            notifyWidget()
             return true
         }
         return true
@@ -1101,7 +1201,6 @@ class CoreRepository(
                     persistTrafficNow()
                     core.stop()
                     _trafficState.update { it.copy(upSpeed = 0L, downSpeed = 0L) }
-                    _proxiesState.value = ProxiesUiState()
                     _connectionsState.value = ConnectionsUiState()
                     _outboundIpState.value = OutboundIpState()
                     lastIpNodeKey = ""
@@ -1115,6 +1214,8 @@ class CoreRepository(
                             mode = settingsRepo.settings.value.mode
                         )
                     }
+                    refreshOfflineProxies()
+                    notifyWidget()
                 } finally {
                     expectingStop = false
                     onComplete()
@@ -1179,6 +1280,7 @@ class CoreRepository(
                 }
                 lastIpNodeKey = ""
                 _coreState.update { it.copy(mode = mode, paused = false) }
+                notifyWidget()
             } finally {
                 onComplete()
             }
@@ -1221,6 +1323,8 @@ class CoreRepository(
         // must still be savable before the first install.
         if (!running && !core.binaryExists()) {
             settingsRepo.updateSettings(s)
+            api.port = ConfigComposer.safeControllerPort(s)
+            refreshOfflineProxies()
             return@withLock true
         }
         // Validate the candidate itself. Persisting first would allow a bad rule
@@ -1229,16 +1333,21 @@ class CoreRepository(
         if (!writeValidated(yaml)) return@withLock false
         if (!running) {
             settingsRepo.updateSettings(s)
+            api.port = ConfigComposer.safeControllerPort(s)
             core.syncTetherMode(s.tetherMode, applyNow = false)
+            refreshOfflineProxies()
             emitMessage("设置已保存，启动内核后生效")
             return@withLock true
         }
-        // Switching between all-apps (fake-ip) and per-app (redir-host), or flipping whitelist/blacklist
-        // changes TUN stack and UID routing rules fundamentally; do a clean restart + netd DNS flush.
+        // Switching between all-apps (fake-ip) and per-app (redir-host), flipping whitelist/blacklist,
+        // or changing mixed/controller listening ports needs a clean restart so listeners rebind cleanly.
         val perAppModeFlipped = prevSettings.perAppEnabled != s.perAppEnabled ||
             (s.perAppEnabled && prevSettings.perAppWhitelist != s.perAppWhitelist)
-        if (perAppModeFlipped) {
+        val portsChanged = prevSettings.mixedPort != s.mixedPort ||
+            prevSettings.controllerPort != s.controllerPort
+        if (perAppModeFlipped || portsChanged) {
             settingsRepo.updateSettings(s)
+            api.port = ConfigComposer.safeControllerPort(s)
             core.syncTetherMode(s.tetherMode, applyNow = false)
             expectingStop = true
             try { core.stop() } finally { expectingStop = false }
@@ -1252,9 +1361,10 @@ class CoreRepository(
             }
             // Roll back on cold-restart failure so the user is not left offline.
             settingsRepo.updateSettings(prevSettings)
+            api.port = ConfigComposer.safeControllerPort(prevSettings)
             previousConfigRestore(previous)
             startEngineLocked()
-            emitMessage("切换分应用模式失败，已恢复原配置")
+            emitMessage(if (portsChanged) "端口修改重启失败，已恢复原配置" else "切换分应用模式失败，已恢复原配置")
             return@withLock false
         }
         val uplink = NetworkRecovery.currentUplinkInterface(app)
@@ -1387,7 +1497,11 @@ class CoreRepository(
     }
 
     fun refreshProxies() {
-        val j = api.proxies()?.optJSONObject("proxies") ?: return
+        val j = api.proxies()?.optJSONObject("proxies")
+        if (j == null) {
+            if (!_coreState.value.coreRunning) refreshOfflineProxies()
+            return
+        }
         val groups = mutableListOf<GroupInfo>()
         val nodes = mutableListOf<NodeInfo>()
         val it = j.keys()
@@ -1423,6 +1537,40 @@ class CoreRepository(
         _proxiesState.value = ProxiesUiState(groups = groups.sortedBy(order), nodes = nodes)
         profileRepo.syncMergedNodeCount(nodes.size)
         maybeCalibrateOutboundIp()
+        notifyWidget()
+    }
+
+    /** Populates UI groups & nodes by parsing the active subscription locally while core is stopped. */
+    fun refreshOfflineProxies() {
+        if (_coreState.value.coreRunning) return
+        val profiles = settingsRepo.profiles.value
+        if (profiles.isEmpty()) {
+            _proxiesState.value = ProxiesUiState()
+            notifyWidget()
+            return
+        }
+        val active = settingsRepo.profile(settingsRepo.activeId.value)
+        val yaml = if (active != null) {
+            profileRepo.composeActive { emptySet() }
+        } else {
+            val first = profiles.firstOrNull { !it.isMerge && it.content.isNotBlank() } ?: profiles.first()
+            if (first.isMerge) {
+                ConfigComposer.merge(
+                    profiles.filter { !it.isMerge && it.content.isNotBlank() }.map { it.content },
+                    settingsRepo.settings.value
+                )
+            } else {
+                ConfigComposer.compose(first.content, settingsRepo.settings.value)
+            }
+        }
+        val (groups, parsedNodes) = ConfigComposer.offlineSnapshot(yaml, settingsRepo.offlineSelections.value)
+        val prevDelays = _proxiesState.value.nodes.associate { it.name to (it.delay to it.alive) }
+        val mergedNodes = parsedNodes.map { n ->
+            val prev = prevDelays[n.name]
+            if (prev != null && prev.first > 0) n.copy(delay = prev.first, alive = prev.second) else n
+        }
+        _proxiesState.value = ProxiesUiState(groups = groups, nodes = mergedNodes)
+        notifyWidget()
     }
 
     private fun resolveActiveLeafNode(groups: List<GroupInfo>): String {
@@ -1461,6 +1609,12 @@ class CoreRepository(
         _proxiesState.update { st ->
             st.copy(groups = st.groups.map { g -> if (g.name == group) g.copy(now = node) else g })
         }
+        if (!_coreState.value.coreRunning) {
+            settingsRepo.setOfflineSelection(group, node)
+            emitMessage("已预选: $node（启动后生效）")
+            notifyWidget()
+            return
+        }
         scope.launch {
             api.select(group, node)
             closeProxyConnections()
@@ -1489,7 +1643,7 @@ class CoreRepository(
             if (_proxiesState.value.groups.isEmpty()) refreshProxies()
             val plan = resolveSpeedTestPlan(_proxiesState.value.groups)
             if (plan == null) {
-                emitMessage(if (coreReachable()) "还没有可测速的策略组，请先导入订阅" else "内核未启动，请先开启代理")
+                emitMessage("还没有可测速的策略组，请先导入订阅")
                 return@launch
             }
             launchSpeedTest(
@@ -1597,7 +1751,12 @@ class CoreRepository(
                     "$effectiveStack（建议改为 Mixed 以提升 UDP 兼容性）"
                 else -> effectiveStack
             }
-            val portConflict = if (api.version() != null) null else core.checkPortConflict()
+            val mixedPort = ConfigComposer.safeMixedPort(curSettings)
+            val ctrlPort = ConfigComposer.safeControllerPort(curSettings)
+            val portConflict = if (api.version() != null) null else core.checkPortConflict(mixedPort, ctrlPort)
+            val lanIp = lanIpv4Address()
+            val geoSummary = core.geoInfoSummary()
+            _updateState.update { it.copy(geoSummary = geoSummary) }
             val abdRow = when {
                 kv["abd"] != "running" -> "无"
                 kv["abdscope"] == "all" ->
@@ -1609,7 +1768,13 @@ class CoreRepository(
                 add("内核版本" to kv["core"].orEmpty().ifBlank { refreshInstalledVersion().ifBlank { "-" } })
                 add("内核状态" to if (api.version() != null) "运行中（API 正常）" else kv["running"].orEmpty().ifBlank { "未运行" })
                 add("内置内核" to bundledCoreVersion)
-                add("端口冲突检测" to (portConflict?.let { "端口 $it 已被占用（请先关闭其他代理）" } ?: "正常（7890 / 9090 可用）"))
+                add("端口冲突检测" to (portConflict?.let { "端口 $it 已被占用（请先关闭其他代理）" } ?: "正常（$mixedPort / $ctrlPort 可用）"))
+                add("局域网代理" to if (curSettings.allowLan) {
+                    if (lanIp.isNotBlank()) "已开启 · $lanIp:$mixedPort" else "已开启 · 端口 $mixedPort"
+                } else {
+                    "仅本机（127.0.0.1:$mixedPort）"
+                })
+                add("Geo 规则库" to geoSummary)
                 add("Android 当前网络" to uplink.ifBlank { "-" })
                 add("内核出站路由" to outboundRoutingRow)
                 add("TUN 协议栈" to tunStackRow)
@@ -1721,6 +1886,38 @@ class CoreRepository(
         job.join()
     }
 
+    private suspend fun <T> withOfflineProbe(block: suspend (MihomoApi) -> T): T {
+        val profiles = settingsRepo.profiles.value
+        val active = settingsRepo.profile(settingsRepo.activeId.value)
+        val yaml = if (active != null) {
+            profileRepo.composeActive { emptySet() }
+        } else {
+            val first = profiles.firstOrNull { !it.isMerge && it.content.isNotBlank() }
+                ?: profiles.firstOrNull()
+                ?: error("请先导入订阅")
+            if (first.isMerge) {
+                ConfigComposer.merge(
+                    profiles.filter { !it.isMerge && it.content.isNotBlank() }.map { it.content },
+                    settingsRepo.settings.value
+                )
+            } else {
+                ConfigComposer.compose(first.content, settingsRepo.settings.value)
+            }
+        }
+        val probeCtrl = core.findFreeLoopbackPort(19090, range = 19090..19190)
+            ?: error("无法分配离线测速控制端口")
+        val probeMixed = core.findFreeLoopbackPort(17890, exclude = setOf(probeCtrl), range = 17890..17990)
+            ?: error("无法分配离线测速监听端口")
+        val probeYaml = ConfigComposer.toProbeConfig(
+            yaml = yaml,
+            controllerPort = probeCtrl,
+            mixedPort = probeMixed,
+            secret = settingsRepo.secret,
+            uplinkInterface = NetworkRecovery.currentUplinkInterface(app)
+        )
+        return core.withEphemeralProbeCore(probeYaml, probeCtrl, settingsRepo.secret, block)
+    }
+
     /** Tests [groupName]'s leaf nodes in parallel (bounded), reporting progress as it goes. */
     private suspend fun runSpeedTest(
         groupName: String,
@@ -1735,6 +1932,11 @@ class CoreRepository(
         val targets = leafNodesOf(groupName)
         if (targets.isEmpty()) {
             emitMessage("策略组「$groupName」里没有可测速的节点")
+            return@coroutineScope
+        }
+        val offline = !coreReachable()
+        if (offline && !core.binaryExists()) {
+            emitMessage("内核未安装，请先授予 Root 权限")
             return@coroutineScope
         }
         _speedTestState.value = SpeedTestState(running = true, groupName = groupName, total = targets.size)
@@ -1765,17 +1967,11 @@ class CoreRepository(
             }
         }
 
-        val flusher = launch {
-            while (isActive) {
-                delay(150L)
-                flushPendingNodes()
-            }
-        }
-        try {
+        suspend fun probeAllWith(probeApi: MihomoApi) = coroutineScope {
             targets.map { node ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
-                        val ms = api.delay(node, timeoutMs = SPEED_TEST_TIMEOUT_MS)
+                        val ms = probeApi.delay(node, timeoutMs = SPEED_TEST_TIMEOUT_MS)
                         if (ms > 0) delays[node] = ms
                         pendingNodeUpdates[node] = if (ms > 0) ms else 0
                         val progress = synchronized(bestLock) {
@@ -1797,8 +1993,26 @@ class CoreRepository(
                     }
                 }
             }.awaitAll()
+        }
+
+        val flusher = launch {
+            while (isActive) {
+                delay(150L)
+                flushPendingNodes()
+            }
+        }
+        try {
+            if (offline) {
+                withOfflineProbe { probeApi -> probeAllWith(probeApi) }
+            } else {
+                probeAllWith(api)
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (t: Throwable) {
+            _speedTestState.value = SpeedTestState()
+            emitMessage("离线测速失败：" + (t.message ?: "请检查配置"))
+            return@coroutineScope
         } finally {
             flusher.cancel()
             flushPendingNodes()
@@ -1817,6 +2031,20 @@ class CoreRepository(
         val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000.0)
         if (best == null) {
             emitMessage("全部节点超时（${"%.1f".format(elapsedSec)}s），请检查订阅或网络")
+            return@coroutineScope
+        }
+        if (offline) {
+            if (autoSelectBest) {
+                settingsRepo.setOfflineSelection(groupName, best.key)
+                _proxiesState.update { st ->
+                    st.copy(groups = st.groups.map { g -> if (g.name == groupName) g.copy(now = best.key) else g })
+                }
+                notifyWidget()
+                emitMessage("离线测速完成：已预选最快节点 ${best.key} · ${best.value}ms")
+            } else {
+                notifyWidget()
+                emitMessage("离线测速完成：${delays.size}/${targets.size} 可用 · 最快 ${best.value}ms")
+            }
             return@coroutineScope
         }
         if (refreshUrlTestGroup != null) {
@@ -1843,6 +2071,7 @@ class CoreRepository(
                 emitMessage("测速完成：最快 ${best.key} · ${best.value}ms（当前策略组无法直接切换）")
             }
         } else {
+            notifyWidget()
             emitMessage("测速完成：${delays.size}/${targets.size} 可用 · 最快 ${best.value}ms")
         }
     }
@@ -1872,7 +2101,20 @@ class CoreRepository(
         scope.launch {
             _testingNodes.update { it + nodeName }
             try {
-                val d = api.delay(nodeName, timeoutMs = 3000)
+                val d = if (coreReachable()) {
+                    api.delay(nodeName, timeoutMs = 3000)
+                } else {
+                    if (!core.binaryExists()) {
+                        emitMessage("内核未安装，请先授予 Root 权限")
+                        return@launch
+                    }
+                    runCatching {
+                        withOfflineProbe { probeApi -> probeApi.delay(nodeName, timeoutMs = 3000) }
+                    }.getOrElse { err ->
+                        emitMessage("离线测速失败：" + (err.message ?: "请检查配置"))
+                        return@launch
+                    }
+                }
                 _proxiesState.update { st ->
                     st.copy(nodes = st.nodes.map { n ->
                         if (n.name == nodeName) n.copy(delay = d, alive = d > 0) else n
@@ -1968,7 +2210,7 @@ class CoreRepository(
         }
         scope.launch {
             _outboundIpState.update { it.copy(loading = true, error = "") }
-            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 7890))
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", currentMixedPort()))
             val result = fetchOutboundIpVia(proxy)
             _outboundIpState.value = result
         }
@@ -2057,7 +2299,7 @@ class CoreRepository(
                         val conn = (if (t.direct) {
                             url.openConnection()
                         } else {
-                            url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 7890)))
+                            url.openConnection(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", currentMixedPort())))
                         }) as HttpURLConnection
                         conn.connectTimeout = 6000
                         conn.readTimeout = 8000
@@ -2090,7 +2332,7 @@ class CoreRepository(
         scope.launch {
             val running = _coreState.value.coreRunning
             emitMessage("正在检查更新…")
-            val rel = CoreUpdater.check(running)
+            val rel = CoreUpdater.check(running, proxyPort = currentMixedPort())
             if (rel == null) {
                 emitMessage("检查失败：无法访问 GitHub（可先开启代理再试）")
                 return@launch
@@ -2132,6 +2374,7 @@ class CoreRepository(
                         dest = gzFile,
                         useProxy = _coreState.value.coreRunning,
                         expectedSize = _updateState.value.coreUpdateSize,
+                        proxyPort = currentMixedPort(),
                         onProgress = { p -> _updateState.update { it.copy(coreUpdateProgress = p) } }
                     )
                     if (!downloaded) {
@@ -2197,8 +2440,9 @@ class CoreRepository(
         emitMessage("正在检查更新…")
         scope.launch {
             val current = BuildConfig.VERSION_NAME
-            val rel = CoreUpdater.latestRelease("De4869/TunClash", true)
-                ?: CoreUpdater.latestRelease("De4869/TunClash", false)
+            val port = currentMixedPort()
+            val rel = CoreUpdater.latestRelease("De4869/TunClash", true, proxyPort = port)
+                ?: CoreUpdater.latestRelease("De4869/TunClash", false, proxyPort = port)
             if (rel != null) {
                 val latest = rel.tag.trim().removePrefix("v")
                 val hasNewer = CoreUpdater.isNewer(latest, current)
@@ -2222,8 +2466,8 @@ class CoreRepository(
                 }
                 return@launch
             }
-            val tag = CoreUpdater.tagFromRedirect("De4869/TunClash", true)
-                ?: CoreUpdater.tagFromRedirect("De4869/TunClash", false)
+            val tag = CoreUpdater.tagFromRedirect("De4869/TunClash", true, proxyPort = port)
+                ?: CoreUpdater.tagFromRedirect("De4869/TunClash", false, proxyPort = port)
             if (tag != null) {
                 val latest = tag.trim().removePrefix("v")
                 val hasNewer = CoreUpdater.isNewer(latest, current)
@@ -2254,6 +2498,135 @@ class CoreRepository(
 
     fun dismissAppUpdate() {
         _updateState.update { it.copy(appUpdateVersion = "") }
+    }
+
+    fun refreshGeoSummary() {
+        scope.launch {
+            if (!RootShell.hasRoot()) return@launch
+            _updateState.update { it.copy(geoSummary = core.geoInfoSummary()) }
+        }
+    }
+
+    fun updateGeoDatabases() {
+        if (_updateState.value.updatingGeo) return
+        scope.launch {
+            if (!RootShell.hasRoot()) {
+                emitMessage("未获得 Root 权限，无法更新 Geo 规则库")
+                return@launch
+            }
+            _updateState.update { it.copy(updatingGeo = true, geoUpdateProgress = 0) }
+            val ipFile = core.createGeoStagingFile("geoip.metadb")
+            val siteFile = core.createGeoStagingFile("geosite.dat")
+            try {
+                val useProxy = _coreState.value.connected
+                val port = currentMixedPort()
+                emitMessage("正在下载 GeoIP 数据库…")
+                val okIp = CoreUpdater.downloadGeoAsset(
+                    fileName = "geoip.metadb",
+                    dest = ipFile,
+                    useProxy = useProxy,
+                    proxyPort = port,
+                    onProgress = { p -> _updateState.update { it.copy(geoUpdateProgress = (p / 2).coerceIn(0, 50)) } }
+                )
+                if (!okIp) {
+                    emitMessage("GeoIP 下载失败，请检查网络后重试")
+                    return@launch
+                }
+                emitMessage("正在下载 GeoSite 数据库…")
+                val okSite = CoreUpdater.downloadGeoAsset(
+                    fileName = "geosite.dat",
+                    dest = siteFile,
+                    useProxy = useProxy,
+                    proxyPort = port,
+                    onProgress = { p -> _updateState.update { it.copy(geoUpdateProgress = (50 + p / 2).coerceIn(50, 100)) } }
+                )
+                if (!okSite) {
+                    emitMessage("GeoSite 下载失败，请检查网络后重试")
+                    return@launch
+                }
+                if (!core.installGeoFiles(ipFile, siteFile)) {
+                    emitMessage("Geo 规则库写入失败")
+                    return@launch
+                }
+                if (_coreState.value.coreRunning && api.version() != null) {
+                    engineMutex.withLock {
+                        val uplink = NetworkRecovery.currentUplinkInterface(app)
+                        val markRouting = isMarkRoutingReadyCached(api.configs(), force = true)
+                        val reloadPath = core.prepareReloadConfig(uplink, markRouting)
+                        try {
+                            api.reloadConfig(reloadPath)
+                        } finally {
+                            core.cleanupReloadConfig()
+                        }
+                        alignOutboundRouting()
+                        core.syncIpv6()
+                        core.syncTetherMode(settingsRepo.settings.value.tetherMode, applyNow = true)
+                    }
+                }
+                val summary = core.geoInfoSummary()
+                _updateState.update { it.copy(geoSummary = summary) }
+                emitMessage("GeoIP / GeoSite 规则库已更新")
+            } finally {
+                ipFile.delete()
+                siteFile.delete()
+                _updateState.update { it.copy(updatingGeo = false) }
+            }
+        }
+    }
+
+    fun exportBackup(includeProfiles: Boolean, password: String): String =
+        BackupManager.exportJson(
+            settings = settingsRepo.settings.value,
+            profiles = settingsRepo.profiles.value,
+            activeId = settingsRepo.activeId.value,
+            includeProfiles = includeProfiles,
+            password = password,
+            appVersion = BuildConfig.VERSION_NAME
+        )
+
+    fun importBackup(rawJson: String, password: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        scope.launch {
+            val parsed = BackupManager.importJson(rawJson, password = password, keepSecret = settingsRepo.secret)
+            if (parsed.isFailure) {
+                val msg = parsed.exceptionOrNull()?.message ?: "导入失败"
+                emitMessage(msg)
+                onDone(false, msg)
+                return@launch
+            }
+            val payload = parsed.getOrThrow()
+            val prevSettings = settingsRepo.settings.value
+            val prevProfiles = settingsRepo.profiles.value
+            val prevActiveId = settingsRepo.activeId.value
+            if (payload.includesProfiles) {
+                settingsRepo.replaceProfiles(payload.profiles)
+                settingsRepo.setActiveId(payload.activeId)
+            }
+            val ok = applySettingsSuspend(payload.settings)
+            if (!ok) {
+                if (payload.includesProfiles) {
+                    settingsRepo.replaceProfiles(prevProfiles)
+                    settingsRepo.setActiveId(prevActiveId)
+                }
+                settingsRepo.updateSettings(prevSettings)
+                val msg = "备份配置未通过内核校验，已保持原设置不变"
+                emitMessage(msg)
+                onDone(false, msg)
+                return@launch
+            }
+            core.setBootStart(payload.settings.bootStart, payload.settings)
+            core.syncNotifyFlag(payload.settings.notifyNetworkSwitch || payload.settings.overlayNetworkSwitch)
+            core.syncAutoFailoverFlag(payload.settings.autoFailover)
+            core.syncSubUpdateHours(payload.settings.subUpdateHours)
+            SubAutoUpdateScheduler.sync(app, payload.settings.subUpdateHours)
+            if (!_coreState.value.coreRunning) refreshOfflineProxies()
+            val summary = if (payload.includesProfiles) {
+                "已恢复设置与 ${payload.profiles.size} 份订阅"
+            } else {
+                "已恢复设置与规则（保留现有订阅）"
+            }
+            emitMessage(summary)
+            onDone(true, summary)
+        }
     }
 
     private fun startStreams() {

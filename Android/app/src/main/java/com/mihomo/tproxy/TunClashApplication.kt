@@ -11,6 +11,10 @@ class AppContainer(app: Application) {
     val settingsRepo: SettingsRepository = SettingsRepository(app)
     val profileRepo: ProfileRepository = ProfileRepository(settingsRepo)
     val coreRepo: CoreRepository = CoreRepository(app, settingsRepo, profileRepo)
+
+    init {
+        profileRepo.activeProxyPortProvider = { coreRepo.activeProxyPortOrNull() }
+    }
 }
 
 class TunClashApplication : Application() {

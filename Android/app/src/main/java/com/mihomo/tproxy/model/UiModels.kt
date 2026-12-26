@@ -209,7 +209,10 @@ data class UpdateUiState(
     val coreUpdateUrl: String = "",
     val coreUpdateSize: Long = 0L,
     val updatingCore: Boolean = false,
-    val coreUpdateProgress: Int = 0
+    val coreUpdateProgress: Int = 0,
+    val updatingGeo: Boolean = false,
+    val geoUpdateProgress: Int = 0,
+    val geoSummary: String = ""
 )
 
 /** One row of the built-in diagnostics report (label to value). */

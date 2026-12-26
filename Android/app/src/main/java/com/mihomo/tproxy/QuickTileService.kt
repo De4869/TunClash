@@ -39,6 +39,15 @@ class QuickTileService : TileService() {
             }.getOrNull().orEmpty() else ""
             val paused = running && liveMode == "direct" &&
                 (container.settingsRepo.paused.value || container.coreRepo.core.pauseFlagState() == true)
+            if (running && container.coreRepo.proxiesState.value.groups.isEmpty()) {
+                runCatching { container.coreRepo.refreshProxies() }
+            }
+            val (_, activeLeaf, _) = container.coreRepo.activeNodeSummary()
+            val modeLabel = when (liveMode) {
+                "global" -> "全局"
+                "direct" -> "直连"
+                else -> "规则"
+            }
             withContext(Dispatchers.Main) {
                 qsTile?.let { tile ->
                     tile.state = if (running && !paused) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
@@ -47,7 +56,8 @@ class QuickTileService : TileService() {
                         tile.subtitle = when {
                             !running -> "未运行"
                             paused -> "已暂停"
-                            else -> "已连接"
+                            activeLeaf.isNotBlank() -> "$modeLabel · ${activeLeaf.take(16)}"
+                            else -> "已连接 · $modeLabel"
                         }
                     }
                     tile.updateTile()

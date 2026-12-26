@@ -17,7 +17,7 @@ internal enum class AutomationAction { START, STOP, PAUSE, RESUME, SET_MODE }
 
 internal sealed interface AutomationRequest {
     data class Command(val action: AutomationAction, val mode: String? = null) : AutomationRequest
-    data class InstallConfig(val url: String) : AutomationRequest
+    data class InstallConfig(val url: String, val name: String = "") : AutomationRequest
 }
 
 internal object AutomationContract {
@@ -25,6 +25,7 @@ internal object AutomationContract {
     const val EXTRA_ACTION = "action"
     const val EXTRA_MODE = "mode"
     const val EXTRA_PENDING_PROFILE_URL = "pending_profile_url"
+    const val EXTRA_PENDING_PROFILE_NAME = "pending_profile_name"
     private val modes = setOf("rule", "global", "direct")
 
     fun fromBroadcast(intent: Intent): AutomationRequest.Command? = parseBroadcast(
@@ -48,16 +49,23 @@ internal object AutomationContract {
 
     internal fun parseDeepLink(value: String): AutomationRequest? {
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
-        if (uri.scheme != "tunclash" || !uri.userInfo.isNullOrEmpty() ||
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if ((scheme != "tunclash" && scheme != "clash") || !uri.userInfo.isNullOrEmpty() ||
             uri.port != -1 || !uri.path.isNullOrEmpty() || uri.fragment != null
         ) return null
         val query = parseQuery(uri.rawQuery) ?: return null
         val action = uri.host?.lowercase() ?: return null
         if (action == "install-config") {
-            if (query.keys != setOf("url")) return null
+            val allowed = setOf("url", "name")
+            if ("url" !in query.keys || !query.keys.all { it in allowed }) return null
             val url = query["url"]?.singleOrNull()?.trim().orEmpty()
-            return if (isHttpUrl(url)) AutomationRequest.InstallConfig(url) else null
+            val nameValues = query["name"]
+            if (nameValues != null && nameValues.size != 1) return null
+            val name = nameValues?.singleOrNull()?.trim()?.take(120).orEmpty()
+            return if (isHttpUrl(url)) AutomationRequest.InstallConfig(url, name) else null
         }
+        // clash:// is strictly scoped to subscription import confirmation; never expose control actions on it.
+        if (scheme == "clash") return null
         val expected = if (action == "switch") "mode" else null
         if (query.keys != setOfNotNull(expected)) return null
         return command(action, if (expected == null) null else query["mode"]?.singleOrNull())
@@ -119,6 +127,7 @@ class AutomationActivity : Activity() {
                     startActivity(
                         Intent(this, MainActivity::class.java)
                             .putExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL, request.url)
+                            .putExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME, request.name)
                             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     )
                     finish()

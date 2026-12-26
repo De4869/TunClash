@@ -61,6 +61,9 @@ class SettingsRepository(
     private val _trafficTotals = MutableStateFlow(0L to 0L)
     val trafficTotals: StateFlow<Pair<Long, Long>> = _trafficTotals.asStateFlow()
 
+    private val _offlineSelections = MutableStateFlow<Map<String, String>>(emptyMap())
+    val offlineSelections: StateFlow<Map<String, String>> = _offlineSelections.asStateFlow()
+
     init {
         val initial = runBlocking(Dispatchers.IO) { dataStore.data.first() }
         hydrate(initial)
@@ -79,6 +82,7 @@ class SettingsRepository(
         _paused.value = prefs[KEY_PAUSED] ?: false
         _trafficTotals.value = (prefs[KEY_UP_TOTAL] ?: 0L).coerceAtLeast(0L) to
             (prefs[KEY_DOWN_TOTAL] ?: 0L).coerceAtLeast(0L)
+        _offlineSelections.value = decodeStringMap(prefs[KEY_OFFLINE_SELECTIONS].orEmpty())
     }
 
     fun updateSettings(next: ProxySettings) {
@@ -158,6 +162,26 @@ class SettingsRepository(
         saveTrafficTotals(0L, 0L)
     }
 
+    fun setOfflineSelection(group: String, node: String) {
+        if (group.isBlank() || node.isBlank()) return
+        synchronized(writeLock) {
+            _offlineSelections.value = _offlineSelections.value + (group to node)
+        }
+        scope.launch {
+            dataStore.edit { it[KEY_OFFLINE_SELECTIONS] = encodeStringMap(_offlineSelections.value) }
+        }
+    }
+
+    fun clearOfflineSelections() {
+        synchronized(writeLock) {
+            if (_offlineSelections.value.isEmpty()) return
+            _offlineSelections.value = emptyMap()
+        }
+        scope.launch {
+            dataStore.edit { it[KEY_OFFLINE_SELECTIONS] = "{}" }
+        }
+    }
+
     fun newId(): String = UUID.randomUUID().toString().substring(0, 8)
 
     /** Ensures all prior asynchronous DataStore writes have completed before a JobService exits. */
@@ -173,9 +197,42 @@ class SettingsRepository(
         private val KEY_PAUSED = booleanPreferencesKey("paused")
         private val KEY_UP_TOTAL = longPreferencesKey("traffic_up_total")
         private val KEY_DOWN_TOTAL = longPreferencesKey("traffic_down_total")
+        private val KEY_OFFLINE_SELECTIONS = stringPreferencesKey("offline_selections")
+
+        internal fun decodeStringMap(raw: String): Map<String, String> {
+            val j = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            val keys = j.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = j.optString(k)
+                if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+            }
+            return out
+        }
+
+        internal fun encodeStringMap(map: Map<String, String>): String {
+            val j = JSONObject()
+            map.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) j.put(k, v) }
+            return j.toString()
+        }
+
+        internal fun sanitizeMixedPort(raw: Int): Int =
+            if (raw in 1024..65535 && raw != 1053) raw else 7890
+
+        internal fun sanitizeControllerPort(raw: Int, mixedPort: Int): Int {
+            val base = if (raw in 1024..65535 && raw != 1053) raw else 9090
+            return if (base == mixedPort) {
+                if (mixedPort == 9090) 9091 else 9090
+            } else {
+                base
+            }
+        }
 
         internal fun decodeSettings(raw: String, secret: String): ProxySettings {
             val j = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+            val mixedPort = sanitizeMixedPort(j.optInt("mixedPort", 7890))
+            val controllerPort = sanitizeControllerPort(j.optInt("controllerPort", 9090), mixedPort)
             return ProxySettings(
                 themeMode = j.optString("themeMode", "system"),
                 dynamicColor = j.optBoolean("dynamicColor", true),
@@ -223,6 +280,9 @@ class SettingsRepository(
                 nonWifiMode = j.optString("nonWifiMode", ""),
                 customRulesTop = j.optString("customRulesTop", ""),
                 customRulesBottom = j.optString("customRulesBottom", ""),
+                allowLan = j.optBoolean("allowLan", false),
+                mixedPort = mixedPort,
+                controllerPort = controllerPort,
                 secret = secret
             )
         }
@@ -269,6 +329,10 @@ class SettingsRepository(
             j.put("nonWifiMode", v.nonWifiMode)
             j.put("customRulesTop", v.customRulesTop)
             j.put("customRulesBottom", v.customRulesBottom)
+            j.put("allowLan", v.allowLan)
+            val safeMixed = sanitizeMixedPort(v.mixedPort)
+            j.put("mixedPort", safeMixed)
+            j.put("controllerPort", sanitizeControllerPort(v.controllerPort, safeMixed))
             return j.toString()
         }
 

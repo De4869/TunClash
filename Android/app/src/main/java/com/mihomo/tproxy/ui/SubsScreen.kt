@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -178,6 +179,7 @@ private fun MergeBannerCard(profiles: List<Profile>, onMerge: () -> Unit) {
 @Composable
 private fun ProfileCard(p: Profile, active: Boolean, vm: SubsViewModel) {
     var confirmDelete by remember { mutableStateOf(false) }
+    var showEdit by remember { mutableStateOf(false) }
     val cs = MaterialTheme.colorScheme
     val status = LocalStatusColors.current
 
@@ -244,6 +246,14 @@ private fun ProfileCard(p: Profile, active: Boolean, vm: SubsViewModel) {
                         )
                     }
                 }
+                IconButton(onClick = { showEdit = true }) {
+                    Icon(
+                        Icons.Rounded.Edit,
+                        contentDescription = "编辑订阅",
+                        tint = cs.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
                 IconButton(onClick = { confirmDelete = true }) {
                     Icon(
                         Icons.Rounded.DeleteOutline,
@@ -286,6 +296,10 @@ private fun ProfileCard(p: Profile, active: Boolean, vm: SubsViewModel) {
                 }
             }
         }
+    }
+
+    if (showEdit) {
+        EditProfileDialog(profile = p, vm = vm, onDismiss = { showEdit = false })
     }
 
     if (confirmDelete) {

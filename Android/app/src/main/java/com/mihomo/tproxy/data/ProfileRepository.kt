@@ -30,10 +30,19 @@ data class ProfileUpdateSummary(
  */
 class ProfileRepository(
     private val settingsRepo: SettingsRepository,
-    private val fetcher: (String, Int, Boolean) -> SubResult = { url, _, insecure ->
-        SubFetcher.fetch(url, insecure = insecure)
-    }
+    private val fetcher: ((String, Int, Boolean) -> SubResult)? = null
 ) {
+    @Volatile
+    var activeProxyPortProvider: () -> Int? = { null }
+
+    private fun fetchSub(url: String, timeoutMs: Int, insecure: Boolean): SubResult {
+        val custom = fetcher
+        return if (custom != null) {
+            custom(url, timeoutMs, insecure)
+        } else {
+            SubFetcher.fetch(url, timeoutMs = timeoutMs, insecure = insecure, proxyPort = activeProxyPortProvider())
+        }
+    }
     private fun requireUsableSubscription(content: String, previousContent: String) {
         require(content.isNotBlank() || previousContent.isBlank()) { "订阅返回空内容，已保留原配置" }
         val trimmed = content.trimStart()
@@ -74,17 +83,18 @@ class ProfileRepository(
         }
     }
 
-    fun addProfile(raw: String): Result<Profile> {
+    fun addProfile(raw: String, customName: String = ""): Result<Profile> {
         val text = raw.trim()
+        val preferredName = customName.trim()
         if (text.isBlank()) return Result.failure(IllegalArgumentException("内容为空"))
         val isUrl = (text.startsWith("http://") || text.startsWith("https://")) && !text.contains("\n")
         return if (isUrl) {
             runCatching {
-                val sub = fetcher(text, 20000, settingsRepo.settings.value.skipTlsVerify)
+                val sub = fetchSub(text, 20000, settingsRepo.settings.value.skipTlsVerify)
                 requireUsableSubscription(sub.content, "")
                 val p = Profile(
                     id = settingsRepo.newId(),
-                    name = sub.title.ifBlank { "订阅 " + (settingsRepo.profiles.value.size + 1) },
+                    name = preferredName.ifBlank { sub.title.ifBlank { "订阅 " + (settingsRepo.profiles.value.size + 1) } },
                     kind = "url",
                     url = text,
                     content = sub.content,
@@ -107,7 +117,7 @@ class ProfileRepository(
             }
             val p = Profile(
                 id = settingsRepo.newId(),
-                name = "本地配置 " + (settingsRepo.profiles.value.size + 1),
+                name = preferredName.ifBlank { "本地配置 " + (settingsRepo.profiles.value.size + 1) },
                 kind = if (text.contains("proxies:")) "yaml" else "links",
                 content = text,
                 updatedAt = System.currentTimeMillis(),
@@ -118,11 +128,81 @@ class ProfileRepository(
         }
     }
 
+    /**
+     * Renames a profile and optionally updates its subscription URL or local content.
+     * Returns `(updatedProfile, contentChanged)` so the caller only reloads Mihomo when needed.
+     */
+    fun editProfile(id: String, newName: String, newPayload: String): Result<Pair<Profile, Boolean>> {
+        val p = settingsRepo.profile(id) ?: return Result.failure(IllegalStateException("配置不存在"))
+        val cleanName = newName.trim().ifBlank { p.name }
+        if (p.isMerge) {
+            val next = p.copy(name = cleanName)
+            settingsRepo.upsertProfile(next)
+            return Result.success(next to false)
+        }
+        val cleanPayload = newPayload.trim()
+        return if (p.kind == "url") {
+            if (cleanPayload.isBlank() || !(cleanPayload.startsWith("http://") || cleanPayload.startsWith("https://")) || cleanPayload.contains("\n")) {
+                return Result.failure(IllegalArgumentException("请输入有效的 http(s) 订阅链接"))
+            }
+            if (cleanPayload == p.url) {
+                val next = p.copy(name = cleanName)
+                settingsRepo.upsertProfile(next)
+                Result.success(next to false)
+            } else {
+                runCatching {
+                    val sub = fetchSub(cleanPayload, 20000, settingsRepo.settings.value.skipTlsVerify)
+                    requireUsableSubscription(sub.content, p.content)
+                    val next = p.copy(
+                        name = cleanName,
+                        url = cleanPayload,
+                        content = sub.content,
+                        updatedAt = System.currentTimeMillis(),
+                        upload = sub.upload,
+                        download = sub.download,
+                        total = sub.total,
+                        expire = sub.expire,
+                        nodeCount = ConfigComposer.nodeCount(sub.content)
+                    )
+                    settingsRepo.upsertProfile(next)
+                    refreshMerge()
+                    next to true
+                }
+            }
+        } else {
+            if (cleanPayload.isBlank()) {
+                return Result.failure(IllegalArgumentException("配置内容不能为空"))
+            }
+            val changed = cleanPayload != p.content.trim()
+            if (!changed) {
+                val next = p.copy(name = cleanName)
+                settingsRepo.upsertProfile(next)
+                return Result.success(next to false)
+            }
+            val count = ConfigComposer.nodeCount(cleanPayload)
+            val looksLikeConfig = cleanPayload.contains("proxies:") || cleanPayload.contains("proxy-providers:") ||
+                cleanPayload.contains("proxy-groups:") || cleanPayload.contains("rules:")
+            if (count == 0 && !looksLikeConfig) {
+                return Result.failure(IllegalArgumentException("未识别到有效配置或节点，请检查内容"))
+            }
+            val next = p.copy(
+                name = cleanName,
+                kind = if (cleanPayload.contains("proxies:")) "yaml" else "links",
+                content = cleanPayload,
+                updatedAt = System.currentTimeMillis(),
+                nodeCount = count
+            )
+            settingsRepo.upsertProfile(next)
+            refreshMerge()
+            Result.success(next to true)
+        }
+    }
+
     fun updateProfile(id: String): Result<Profile> {
         val p = settingsRepo.profile(id) ?: return Result.failure(IllegalStateException("配置不存在"))
         if (p.url.isBlank()) return Result.failure(IllegalStateException("本地配置无需更新"))
         return runCatching {
-            val sub = fetcher(p.url, 20000, settingsRepo.settings.value.skipTlsVerify)
+            val sub = fetchSub(p.url, 20000, settingsRepo.settings.value.skipTlsVerify)
             requireUsableSubscription(sub.content, p.content)
             val next = p.copy(
                 content = sub.content,
@@ -154,7 +234,7 @@ class ProfileRepository(
             val jobs = targets.map { p ->
                 Callable {
                     try {
-                        val sub = fetcher(p.url, 20000, insecure)
+                        val sub = fetchSub(p.url, 20000, insecure)
                         requireUsableSubscription(sub.content, p.content)
                         val next = p.copy(
                             content = sub.content,
@@ -252,7 +332,7 @@ class ProfileRepository(
         var ok = 0
         val list = s0.adSources.map { src ->
             val text = runCatching {
-                SubFetcher.fetch(src.url, 25000, s0.skipTlsVerify).content
+                SubFetcher.fetch(src.url, 25000, s0.skipTlsVerify, proxyPort = activeProxyPortProvider()).content
             }.getOrNull()
             if (text == null) src else {
                 ok++

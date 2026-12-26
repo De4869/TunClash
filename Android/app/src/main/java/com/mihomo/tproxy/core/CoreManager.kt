@@ -158,6 +158,157 @@ class CoreManager(private val ctx: Context) {
     /** Staging file path for streaming a downloaded core .gz archive without heap spikes. */
     fun createUpdateStagingFile(): File = File(stage, "core.download.gz")
 
+    /** Staging file path for downloading geoip.metadb / geosite.dat before atomic root install. */
+    fun createGeoStagingFile(name: String): File = File(stage, "$name.download")
+
+    /** Summarizes on-device GeoIP & GeoSite database sizes and last update time. */
+    fun geoInfoSummary(): String {
+        val sh = RootShell.exec(
+            "s1=\$(stat -c '%s %Y' '$DIR/data/geoip.metadb' 2>/dev/null); " +
+                "s2=\$(stat -c '%s %Y' '$DIR/data/geosite.dat' 2>/dev/null); " +
+                "echo \"ip=\${s1}\"; echo \"site=\${s2}\"",
+            8
+        ).out
+        fun parse(line: String): Pair<Long, Long>? {
+            val parts = line.substringAfter('=', "").trim().split(Regex("\\s+"))
+            if (parts.size < 2) return null
+            val size = parts[0].toLongOrNull() ?: return null
+            val mtime = parts[1].toLongOrNull() ?: return null
+            return size to mtime
+        }
+        val ip = sh.lines().firstOrNull { it.startsWith("ip=") }?.let(::parse)
+        val site = sh.lines().firstOrNull { it.startsWith("site=") }?.let(::parse)
+        if (ip == null && site == null) return "未安装"
+        fun fmtMb(bytes: Long) = String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
+        val latestSec = maxOf(ip?.second ?: 0L, site?.second ?: 0L)
+        val dateStr = if (latestSec > 1_000_000_000L) {
+            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(latestSec * 1000L))
+        } else ""
+        return buildList {
+            ip?.let { add("GeoIP ${fmtMb(it.first)}") }
+            site?.let { add("GeoSite ${fmtMb(it.first)}") }
+            if (dateStr.isNotBlank()) add(dateStr)
+        }.joinToString(" · ")
+    }
+
+    /** Atomically replaces both geoip.metadb and geosite.dat on device. */
+    fun installGeoFiles(geoipFile: File, geositeFile: File): Boolean {
+        if (!geoipFile.isFile || geoipFile.length() < 1_000_000L) return false
+        if (!geositeFile.isFile || geositeFile.length() < 1_000_000L) return false
+        val ipStage = "$DIR/data/geoip.metadb.new"
+        val siteStage = "$DIR/data/geosite.dat.new"
+        if (!pushFile(geoipFile, ipStage, 0b110100100)) {
+            RootShell.exec("rm -f '$ipStage'", 6)
+            return false
+        }
+        if (!pushFile(geositeFile, siteStage, 0b110100100)) {
+            RootShell.exec("rm -f '$ipStage' '$siteStage'", 6)
+            return false
+        }
+        val r = RootShell.exec(
+            "mv -f '$ipStage' '$DIR/data/geoip.metadb' && mv -f '$siteStage' '$DIR/data/geosite.dat' && echo ok",
+            15
+        )
+        if (!r.ok || !r.out.contains("ok")) {
+            RootShell.exec("rm -f '$ipStage' '$siteStage'", 6)
+            return false
+        }
+        return true
+    }
+
+    /** Picks a free loopback port starting with [preferred], then scanning [range]. */
+    fun findFreeLoopbackPort(
+        preferred: Int,
+        exclude: Set<Int> = emptySet(),
+        range: IntRange = 9090..9099
+    ): Int? {
+        val candidates = buildList {
+            if (preferred in 1024..65535 && preferred !in exclude) add(preferred)
+            for (p in range) {
+                if (p != preferred && p !in exclude) add(p)
+            }
+        }
+        for (p in candidates) {
+            val free = runCatching {
+                java.net.ServerSocket().use { ss ->
+                    ss.reuseAddress = true
+                    ss.bind(java.net.InetSocketAddress("127.0.0.1", p))
+                    true
+                }
+            }.getOrDefault(false)
+            if (free) return p
+        }
+        return null
+    }
+
+    /**
+     * Runs a temporary zero-TUN mihomo instance bound only to loopback [probePort] for offline
+     * node delay probing, and guarantees process/file teardown on exit or cancellation.
+     */
+    suspend fun <T> withEphemeralProbeCore(
+        probeYaml: String,
+        probePort: Int,
+        secret: String,
+        block: suspend (MihomoApi) -> T
+    ): T {
+        val probeCfg = "$DIR/data/.probe.yaml"
+        val probePid = "$DIR/run/probe.pid"
+        val probeLog = "$DIR/logs/probe.log"
+        if (!pushBytes(probeCfg, probeYaml.toByteArray(), 0b110100100)) {
+            error("无法写入离线测速配置")
+        }
+        // Note: a one-line "A && nohup ... & echo $!" backgrounds the WHOLE and-list in
+        // mksh, so $! is a subshell pid, not mihomo's - and that subshell dies with the
+        // command line. Keep the chain as separate lines so `&` only backgrounds mihomo.
+        val startRes = RootShell.exec(
+            "mkdir -p $DIR/run\n" +
+                "if [ -f '$probePid' ]; then p=\$(cat '$probePid' 2>/dev/null); [ -n \"\$p\" ] && kill -9 \$p 2>/dev/null; rm -f '$probePid'; fi\n" +
+                "nohup '$BIN' -d '$DIR/data' -f '$probeCfg' </dev/null >'$probeLog' 2>&1 &\n" +
+                "echo \$! > '$probePid'\n" +
+                "echo started\n",
+            15
+        )
+        if (!startRes.ok || !startRes.out.contains("started")) {
+            RootShell.exec("rm -f '$probeCfg' '$probePid'", 6)
+            error("离线测速引擎启动失败: " + startRes.message.take(200))
+        }
+        val probeApi = MihomoApi(secret = secret, port = probePort)
+        try {
+            var ready = false
+            for (i in 0 until 40) {
+                if (probeApi.version() != null) {
+                    ready = true
+                    break
+                }
+                kotlinx.coroutines.delay(100)
+            }
+            if (!ready) {
+                val diag = RootShell.exec(
+                    "p=\$(cat '$probePid' 2>/dev/null); echo pid=\$p; " +
+                        "if [ -n \"\$p\" ] && kill -0 \$p 2>/dev/null; then echo alive=1; else echo alive=0; fi; " +
+                        "ps -A | grep '[m]ihomo' | head -3; " +
+                        "ss -ltn 2>/dev/null | grep -E '127.0.0.1:($probePort|1909[0-9]|1909[0-9]|178[0-9][0-9])' | head -5; " +
+                        "echo ---probe.log---; tail -n 12 '$probeLog' 2>/dev/null",
+                    8
+                ).out.trim()
+                error("离线测速引擎未响应 [$diag]")
+            }
+            return block(probeApi)
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                RootShell.exec(
+                    "if [ -f '$probePid' ]; then " +
+                        "p=\$(cat '$probePid' 2>/dev/null); " +
+                        "kill -TERM \$p 2>/dev/null; " +
+                        "i=0; while kill -0 \$p 2>/dev/null && [ \$i -lt 5 ]; do sleep 0.1; i=\$((i+1)); done; " +
+                        "kill -9 \$p 2>/dev/null; " +
+                        "fi; rm -f '$probePid' '$probeCfg'",
+                    10
+                )
+            }
+        }
+    }
+
     /**
      * Replaces the core from a downloaded .gz asset. The candidate is executed
      * from a staging path before the atomic rename, so validation and I/O
@@ -425,9 +576,9 @@ class CoreManager(private val ctx: Context) {
     /** Flushes Android netd's shared DNS cache so unselected/re-routed apps drop stale Fake-IP entries. */
     fun flushNetdDns(): Boolean = RootShell.exec("sh $CTL flush_dns", 8).ok
 
-    /** Returns `7890 (proc)` / `9090 (proc)` if another process occupies our ports while core is stopped. */
-    fun checkPortConflict(): String? {
-        val r = RootShell.exec("sh $CTL check_ports", 8)
+    /** Returns `<port> (proc)` if another process occupies our ports while core is stopped. */
+    fun checkPortConflict(mixedPort: Int = 7890, controllerPort: Int = 9090): String? {
+        val r = RootShell.exec("sh $CTL check_ports $mixedPort $controllerPort", 8)
         val line = r.out.lineSequence().firstOrNull { it.startsWith("port_conflict:") } ?: return null
         return line.removePrefix("port_conflict:").trim().takeIf { it.isNotBlank() }
     }

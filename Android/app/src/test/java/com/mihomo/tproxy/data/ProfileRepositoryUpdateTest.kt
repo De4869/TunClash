@@ -13,7 +13,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.util.Collections
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -28,7 +30,7 @@ class ProfileRepositoryUpdateTest {
         fetcher: (String, Int, Boolean) -> SubResult
     ): Pair<SettingsRepository, ProfileRepository> {
         val store = PreferenceDataStoreFactory.create(scope = scope) {
-            temp.newFile("settings-${System.nanoTime()}.preferences_pb")
+            File(temp.root, "settings-${System.nanoTime()}.preferences_pb")
         }
         val settings = SettingsRepository(store, scope)
         return settings to ProfileRepository(settings, fetcher)
@@ -146,7 +148,7 @@ class ProfileRepositoryUpdateTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = PreferenceDataStoreFactory.create(scope = scope) {
-                temp.newFile("concurrent.preferences_pb")
+                File(temp.root, "concurrent-${System.nanoTime()}.preferences_pb")
             }
             val settings = SettingsRepository(store, scope)
             val errors = Collections.synchronizedList(mutableListOf<Throwable>())
@@ -164,11 +166,11 @@ class ProfileRepositoryUpdateTest {
             pool.shutdownNow()
             assertTrue(errors.isEmpty())
             val deadline = System.currentTimeMillis() + 5_000
-            var restored: SettingsRepository
-            do {
-                Thread.sleep(50)
-                restored = SettingsRepository(store, scope)
-            } while (restored.profiles.value.size < 40 && System.currentTimeMillis() < deadline)
+            while (settings.profiles.value.size < 40 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20)
+            }
+            runBlocking { settings.flushWrites() }
+            val restored = SettingsRepository(store, scope)
             assertEquals(40, restored.profiles.value.size)
             assertFalse(restored.profiles.value.any { it.content.isBlank() })
         } finally {

@@ -6,6 +6,8 @@ PREV=$DIR/bin/mihomo.prev.gz
 VERSION_PREV=$DIR/.version.prev
 LOG=$DIR/logs/update.log
 TMP=/data/local/tmp
+MIXED_PORT=$(sed -n 's/^mixed-port:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DIR/data/config.yaml" 2>/dev/null | head -n 1)
+[ -n "$MIXED_PORT" ] || MIXED_PORT=7890
 RAW_API="https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
 PROXY_API="https://gh-proxy.com/$RAW_API"
 
@@ -40,7 +42,7 @@ rollback() {
 
 echo "checking latest release..."
 USE_LOCAL_PROXY=0
-if curl -fsS -m 20 -x http://127.0.0.1:7890 -o $TMP/rel.json "$RAW_API" && grep -q '"tag_name"' $TMP/rel.json; then
+if curl -fsS -m 20 -x "http://127.0.0.1:$MIXED_PORT" -o $TMP/rel.json "$RAW_API" && grep -q '"tag_name"' $TMP/rel.json; then
   USE_LOCAL_PROXY=1
 elif curl -fsS -m 30 -o $TMP/rel.json "$PROXY_API" && grep -q '"tag_name"' $TMP/rel.json; then
   USE_LOCAL_PROXY=0
@@ -61,7 +63,7 @@ if [ "${TAG#v}" = "$CUR" ]; then echo "already latest: $TAG"; exit 0; fi
 echo "downloading $URL"
 rm -f $TMP/core.gz
 if [ "$USE_LOCAL_PROXY" = "1" ]; then
-  curl -fL --max-time 900 -x http://127.0.0.1:7890 -o $TMP/core.gz "$URL" ||
+  curl -fL --max-time 900 -x "http://127.0.0.1:$MIXED_PORT" -o $TMP/core.gz "$URL" ||
     curl -fL --max-time 900 -o $TMP/core.gz "https://gh-proxy.com/$URL" || { echo "failed: download"; exit 1; }
 else
   curl -fL --max-time 900 -o $TMP/core.gz "https://gh-proxy.com/$URL" || { echo "failed: download"; exit 1; }

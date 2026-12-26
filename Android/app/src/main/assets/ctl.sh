@@ -10,6 +10,8 @@ CFG=$DIR/data/config.yaml
 LOGF=$DIR/logs/core.log
 PIDF=$DIR/run/core.pid
 WATCH_PIDF=$DIR/run/netwatch.pid
+MON_PIDF=$DIR/run/ipmon.pid
+MON_FIFO=$DIR/run/ipmon.fifo
 LAST_UPLINK_FILE=$DIR/run/last_uplink
 START_CFG=$DIR/data/.start.yaml
 RELOAD_CFG=$DIR/data/.reload.yaml
@@ -131,9 +133,17 @@ port_owner() {
   return 1
 }
 
+cfg_mixed_port() {
+  p=$(sed -n 's/^mixed-port:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -n 1)
+  [ -n "$p" ] && echo "$p" || echo "7890"
+}
+
 check_ports() {
   is_running && return 0
-  for cp in 7890 9090; do
+  cp_mixed="${1:-$(cfg_mixed_port)}"
+  cp_ctrl="${2:-$(cfg_port)}"
+  for cp in "$cp_mixed" "$cp_ctrl"; do
+    [ -n "$cp" ] || continue
     owner=$(port_owner "$cp")
     if [ -n "$owner" ]; then
       printf '%s (%s)' "$cp" "$owner"
@@ -907,15 +917,57 @@ standalone_failover() {
 }
 
 stop_netwatch() {
+  if [ -f "$MON_PIDF" ]; then
+    MP=$(cat "$MON_PIDF" 2>/dev/null)
+    if [ -n "$MP" ]; then
+      pkill -P "$MP" 2>/dev/null
+      kill -TERM "$MP" 2>/dev/null
+    fi
+    rm -f "$MON_PIDF"
+  fi
   if [ -f "$WATCH_PIDF" ]; then
     WP=$(cat "$WATCH_PIDF" 2>/dev/null)
-    [ -n "$WP" ] && kill -TERM "$WP" 2>/dev/null
+    if [ -n "$WP" ]; then
+      pkill -P "$WP" 2>/dev/null
+      kill -TERM "$WP" 2>/dev/null
+    fi
     rm -f "$WATCH_PIDF"
   fi
+  rm -f "$MON_FIFO" 2>/dev/null
+}
+
+wait_net_event() {
+  _sec="${1:-15}"
+  if [ "${HAS_IP_MONITOR:-0}" -ne 1 ]; then
+    sleep "$_sec"
+    return 0
+  fi
+  if [ ! -p "$MON_FIFO" ]; then
+    rm -f "$MON_FIFO" 2>/dev/null
+    mkfifo "$MON_FIFO" 2>/dev/null || { sleep "$_sec"; return 0; }
+  fi
+  timeout "$_sec" ip monitor route rule addr </dev/null >"$MON_FIFO" 2>/dev/null &
+  _mp=$!
+  echo "$_mp" > "$MON_PIDF" 2>/dev/null
+  IFS= read -r _ev < "$MON_FIFO" 2>/dev/null
+  pkill -P "$_mp" 2>/dev/null
+  kill -TERM "$_mp" 2>/dev/null
+  wait "$_mp" 2>/dev/null
+  rm -f "$MON_PIDF" 2>/dev/null
+  return 0
 }
 
 netwatch_loop() {
+  trap 'if [ -f "$MON_PIDF" ]; then _p=$(cat "$MON_PIDF" 2>/dev/null); if [ -n "$_p" ]; then pkill -P "$_p" 2>/dev/null; kill -TERM "$_p" 2>/dev/null; fi; fi; rm -f "$MON_PIDF" "$MON_FIFO"; exit 0' TERM INT
   sleep 2
+  HAS_IP_MONITOR=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 1 ip monitor route rule addr </dev/null >/dev/null 2>&1
+    _mrc=$?
+    if [ "$_mrc" -eq 124 ] || [ "$_mrc" -eq 0 ]; then
+      HAS_IP_MONITOR=1
+    fi
+  fi
   r4="$(ip rule show 2>/dev/null)"
   r6="$(ip -6 rule show 2>/dev/null)"
   prev_if="$(default_uplink_from_rules "$r4" "$r6")"
@@ -927,20 +979,31 @@ netwatch_loop() {
   sync_tether
   prev_probe="${prev_if}|$(standby_probe_marks_from_rules "$prev_if" "$r4" "$r6" | tr '\n' ',')"
   sync_netprobe "$prev_if" "$r4" "$r6"
-  tick=0
-  offline_ticks=0
+  now_ts=$(date +%s 2>/dev/null)
+  case "$now_ts" in ''|*[!0-9]*) now_ts=0 ;; esac
+  offline_since_ts=0
   link_dropped=0
   last_handoff_ts=0
   last_failover_ts=0
+  last_log_rot_ts="$now_ts"
+  last_selfheal_ts="$now_ts"
+  last_fail_scan_ts="$now_ts"
+  last_sub_chk_ts="$now_ts"
+  last_silent_failover_ts="$now_ts"
   fail_err_prev=0
   fail_log_pos=$(wc -c < "$LOGF" 2>/dev/null | tr -d ' ')
   case "$fail_log_pos" in ''|*[!0-9]*) fail_log_pos=0 ;; esac
+  wait_sec=15
+  [ "$HAS_IP_MONITOR" -eq 1 ] || wait_sec=2
   while is_running; do
-    sleep 1
+    wait_net_event "$wait_sec"
+    is_running || break
+    now_ts=$(date +%s 2>/dev/null)
+    case "$now_ts" in ''|*[!0-9]*) now_ts=0 ;; esac
     # Keep core.log bounded: it is appended by mihomo for every connection, so a long
     # uptime at info level would otherwise grow without limit (≈5MB/day observed).
-    tick=$((tick+1))
-    if [ $((tick % 60)) -eq 0 ]; then
+    if [ $((now_ts - last_log_rot_ts)) -ge 60 ]; then
+      last_log_rot_ts="$now_ts"
       log_size=$(wc -c < "$LOGF" 2>/dev/null | tr -d ' ')
       case "$log_size" in ''|*[!0-9]*) log_size=0 ;; esac
       if [ "$log_size" -gt 10485760 ]; then
@@ -949,38 +1012,37 @@ netwatch_loop() {
         echo "level=info msg=\"[log] rotated core.log at $log_size bytes\"" >> "$LOGF"
       fi
     fi
-    # Cache ip rule dump once per tick to minimize netlink overhead (especially with ADBlocker).
+    # Cache ip rule dump once per wakeup to minimize netlink overhead (especially with ADBlocker).
     r4="$(ip rule show 2>/dev/null)"
-    r6=""
+    r6="$(ip -6 rule show 2>/dev/null)"
     cur_if="$(default_uplink_from_rules "$r4" "")"
     if [ -z "$cur_if" ]; then
-      r6="$(ip -6 rule show 2>/dev/null)"
       cur_if="$(default_uplink_from_rules "$r4" "$r6")"
     fi
-    # Track hotspot/USB tether interfaces & standby validation marks every 2s.
-    if [ $((tick % 2)) -eq 0 ]; then
-      [ -n "$r6" ] || r6="$(ip -6 rule show 2>/dev/null)"
-      cur_tether="$(tether_mode)|$(tether_ifaces_from_rules "$r4" "$r6" | tr '\n' ',')"
-      if [ "$cur_tether" != "$prev_tether" ]; then
-        prev_tether="$cur_tether"
-        sync_tether
-      fi
-      cur_probe="${cur_if}|$(standby_probe_marks_from_rules "$cur_if" "$r4" "$r6" | tr '\n' ',')"
-      if [ "$cur_probe" != "$prev_probe" ]; then
-        prev_probe="$cur_probe"
-        sync_netprobe "$cur_if" "$r4" "$r6"
-      fi
+    # Track hotspot/USB tether interfaces & standby validation marks on every wakeup.
+    cur_tether="$(tether_mode)|$(tether_ifaces_from_rules "$r4" "$r6" | tr '\n' ',')"
+    if [ "$cur_tether" != "$prev_tether" ]; then
+      prev_tether="$cur_tether"
+      sync_tether
+    fi
+    cur_probe="${cur_if}|$(standby_probe_marks_from_rules "$cur_if" "$r4" "$r6" | tr '\n' ',')"
+    if [ "$cur_probe" != "$prev_probe" ]; then
+      prev_probe="$cur_probe"
+      sync_netprobe "$cur_if" "$r4" "$r6"
     fi
     cur_ip="$(iface_addr_token "$cur_if")"
     if [ -z "$cur_if" ] || [ -z "$cur_ip" ]; then
-      offline_ticks=$((offline_ticks+1))
-      if [ "$offline_ticks" -ge 3 ]; then
+      wait_sec=2
+      [ "$HAS_IP_MONITOR" -eq 1 ] || wait_sec=1
+      if [ "$offline_since_ts" -eq 0 ]; then
+        offline_since_ts="$now_ts"
+      elif [ $((now_ts - offline_since_ts)) -ge 3 ]; then
         link_dropped=1
       fi
       # Never keep a dead or bogus SO_BINDTODEVICE binding while offline: with pref 8920
       # active, clearing interface-name avoids loopback and gives 0ms reconnect on link return.
-      if [ $((tick % 5)) -eq 0 ]; then
-        [ -n "$r6" ] || r6="$(ip -6 rule show 2>/dev/null)"
+      if [ $((now_ts - last_selfheal_ts)) -ge 5 ]; then
+        last_selfheal_ts="$now_ts"
         has_self_bypass "$r4" "$r6" || { sync_self_bypass; r4="$(ip rule show 2>/dev/null)"; r6="$(ip -6 rule show 2>/dev/null)"; }
         live_cfg="$(raw_http GET /configs "")"
         if printf '%s' "$live_cfg" | grep -q '"interface-name":'; then
@@ -998,7 +1060,9 @@ netwatch_loop() {
       fi
       continue
     fi
-    offline_ticks=0
+    offline_since_ts=0
+    wait_sec=15
+    [ "$HAS_IP_MONITOR" -eq 1 ] || wait_sec=2
     if [ "$cur_if" != "$prev_if" ] || [ "$cur_ip" != "$prev_ip" ] || [ "$link_dropped" -eq 1 ]; then
       # Brief settle window so Android finishes assigning IP and the foreground app
       # (if awake) gets first crack at flushing connections + group probing.
@@ -1055,31 +1119,32 @@ netwatch_loop() {
       fail_err_prev=0
       fail_log_pos=$(wc -c < "$LOGF" 2>/dev/null | tr -d ' ')
       case "$fail_log_pos" in ''|*[!0-9]*) fail_log_pos=0 ;; esac
-    elif [ $((tick % 5)) -eq 0 ]; then
-      # Periodic self-heal: keep pref 8920 intact, prefer mark-based routing (empty interface-name)
-      # when supported, or fall back to pinning cur_if on non-standard ROMs.
-      [ -n "$r6" ] || r6="$(ip -6 rule show 2>/dev/null)"
-      if ! has_self_bypass "$r4" "$r6"; then
-        sync_self_bypass
-        r4="$(ip rule show 2>/dev/null)"
-        r6="$(ip -6 rule show 2>/dev/null)"
-      fi
-      live_cfg="$(raw_http GET /configs "")"
-      if printf '%s' "$live_cfg" | grep -q '"interface-name":'; then
-        live_if="$(printf '%s' "$live_cfg" | sed -n 's/.*"interface-name":"\([^"]*\)".*/\1/p')"
-        if mark_routing_ready "$live_cfg" "$r4" "$r6"; then
-          if [ -n "$live_if" ]; then
-            rebind_uplink "$cur_if" "$cur_ip" "$live_cfg" "self-heal" 1
+    else
+      if [ $((now_ts - last_selfheal_ts)) -ge 15 ]; then
+        last_selfheal_ts="$now_ts"
+        # Periodic self-heal: keep pref 8920 intact, prefer mark-based routing (empty interface-name)
+        # when supported, or fall back to pinning cur_if on non-standard ROMs.
+        if ! has_self_bypass "$r4" "$r6"; then
+          sync_self_bypass
+          r4="$(ip rule show 2>/dev/null)"
+          r6="$(ip -6 rule show 2>/dev/null)"
+        fi
+        live_cfg="$(raw_http GET /configs "")"
+        if printf '%s' "$live_cfg" | grep -q '"interface-name":'; then
+          live_if="$(printf '%s' "$live_cfg" | sed -n 's/.*"interface-name":"\([^"]*\)".*/\1/p')"
+          if mark_routing_ready "$live_cfg" "$r4" "$r6"; then
+            if [ -n "$live_if" ]; then
+              rebind_uplink "$cur_if" "$cur_ip" "$live_cfg" "self-heal" 1
+            fi
+          elif [ "$live_if" != "$cur_if" ]; then
+            rebind_uplink "$cur_if" "$cur_ip" "$live_cfg" "self-heal" 0
           fi
-        elif [ "$live_if" != "$cur_if" ]; then
-          rebind_uplink "$cur_if" "$cur_ip" "$live_cfg" "self-heal" 0
         fi
       fi
       # Passive smart node failover monitor (zero extra probes when healthy):
       # every 10s scan only newly appended log bytes for real proxy dial failures.
-      if [ $((tick % 10)) -eq 0 ] && [ ! -f "$DIR/no_auto_failover" ]; then
-        now_ts=$(date +%s 2>/dev/null)
-        case "$now_ts" in ''|*[!0-9]*) now_ts=0 ;; esac
+      if [ $((now_ts - last_fail_scan_ts)) -ge 10 ] && [ ! -f "$DIR/no_auto_failover" ]; then
+        last_fail_scan_ts="$now_ts"
         cur_sz=$(wc -c < "$LOGF" 2>/dev/null | tr -d ' ')
         case "$cur_sz" in ''|*[!0-9]*) cur_sz=0 ;; esac
         if [ "$cur_sz" -lt "$fail_log_pos" ]; then
@@ -1101,8 +1166,9 @@ netwatch_loop() {
         trigger_failover=0
         if [ "$win_errs" -ge 3 ] && [ $((now_ts - last_handoff_ts)) -ge 15 ] && [ $((now_ts - last_failover_ts)) -ge 90 ]; then
           trigger_failover=1
-        elif [ $((tick % 180)) -eq 0 ] && [ $((now_ts - last_handoff_ts)) -ge 20 ] && [ $((now_ts - last_failover_ts)) -ge 180 ] &&
+        elif [ $((now_ts - last_silent_failover_ts)) -ge 180 ] && [ $((now_ts - last_handoff_ts)) -ge 20 ] && [ $((now_ts - last_failover_ts)) -ge 180 ] &&
           grep -qE '^log-level:[[:space:]]*(error|silent)' "$CFG" 2>/dev/null; then
+          last_silent_failover_ts="$now_ts"
           trigger_failover=1
         fi
         if [ "$trigger_failover" -eq 1 ] && [ ! -f "$DIR/run/paused" ]; then
@@ -1118,10 +1184,10 @@ netwatch_loop() {
         fi
       fi
       # Standalone module scheduled subscription auto-update (only when App is not installed).
-      if [ $((tick % 1800)) -eq 0 ] && [ -s "$DIR/subs.list" ] && ! pm path com.mihomo.tproxy >/dev/null 2>&1; then
+      if [ $((now_ts - last_sub_chk_ts)) -ge 1800 ] && [ -s "$DIR/subs.list" ] && ! pm path com.mihomo.tproxy >/dev/null 2>&1; then
+        last_sub_chk_ts="$now_ts"
         sh_hrs="$(sub_update_hours)"
         if [ "$sh_hrs" -gt 0 ]; then
-          now_ts=$(date +%s 2>/dev/null)
           last_sub_ts=0
           if [ -f "$DIR/run/last_sub_update" ]; then
             last_sub_ts=$(stat -c %Y "$DIR/run/last_sub_update" 2>/dev/null)
@@ -1140,6 +1206,7 @@ netwatch_loop() {
       fi
     fi
   done
+  rm -f "$MON_PIDF" "$MON_FIFO" 2>/dev/null
   # The core exited while we were watching (crash / OOM / force-stop). Its TUN
   # device is already gone, but the policy rules would keep blackholing every
   # packet, so restore direct networking immediately instead of leaving the
@@ -1304,7 +1371,7 @@ case "$1" in
   stop) stop ;;
   restart) stop; sleep 0.5; start ;;
   status) if is_running; then echo running; else echo stopped; fi ;;
-  check_ports) conflict=$(check_ports); if [ -n "$conflict" ]; then echo "port_conflict:$conflict"; exit 1; else echo ok; fi ;;
+  check_ports) conflict=$(check_ports "$2" "$3"); if [ -n "$conflict" ]; then echo "port_conflict:$conflict"; exit 1; else echo ok; fi ;;
   flush_dns) flush_netd_dns; echo flushed ;;
   cleanup) stop_netwatch; cleanup_tether; cleanup_ipv6; cleanup_rules; flush_netd_dns; echo cleaned ;;
   sync_ipv6) sync_ipv6; echo synced ;;

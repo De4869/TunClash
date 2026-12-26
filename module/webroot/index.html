@@ -109,7 +109,8 @@
 <div class="fade"></div>
 <div class="toast" id="toast"></div>
 <script>
-const DIR="/data/adb/mihomo_tproxy", API="http://127.0.0.1:9090";
+const DIR="/data/adb/mihomo_tproxy";
+let API="http://127.0.0.1:9090", ctrlPort=9090, mixedPort=7890;
 const KSU=window.ksu||window.kernelsu||null;
 let secret="";
 const state={running:false,paused:false,mode:"rule",groups:[],nodes:{},current:"",tab:"home",subview:"",search:"",sort:false,level:"all",q:"",version:"",conns:0,mem:0,routingText:"",tunStack:"",tether:"proxy",autoFailover:true,subHours:24,valErr:"",connFilter:"all",connQ:"",connList:[],diagRows:[],diagLoading:false,diagText:""};
@@ -130,7 +131,15 @@ async function sh(cmd){
 function b64(s){return btoa(unescape(encodeURIComponent(s)));}
 async function writeFile(p,t){await sh("printf '%s' '"+b64(t)+"' | base64 -d > '"+p+"'");}
 async function api(path,method,body,timeoutSec){const tm=Number(timeoutSec)||6;let c="curl -s -m "+tm+" -H 'Authorization: Bearer "+secret+"' ";if(method&&method!=="GET"){if(body!==undefined){await writeFile("/data/local/tmp/.tc_body.json",body);c+="-X "+method+" -H 'Content-Type: application/json' --data-binary @/data/local/tmp/.tc_body.json ";}else c+="-X "+method+" ";}c+="'"+API+path+"'";const o=await sh(c);if(!o)return null;try{return JSON.parse(o);}catch(e){return null;}}
-async function loadSecret(){secret=await sh("grep '^secret:' "+DIR+"/data/config.yaml 2>/dev/null | head -1 | sed 's/.*: *//' | tr -d '\"'");if(!secret)secret=await sh("cat "+DIR+"/secret 2>/dev/null");}
+async function loadSecret(){
+  secret=await sh("grep '^secret:' "+DIR+"/data/config.yaml 2>/dev/null | head -1 | sed 's/.*: *//' | tr -d '\"'");
+  if(!secret)secret=await sh("cat "+DIR+"/secret 2>/dev/null");
+  const cp=parseInt(await sh("sed -n 's/^external-controller:[[:space:]]*.*:\\([0-9][0-9]*\\).*/\\1/p' "+DIR+"/data/config.yaml 2>/dev/null | head -1"),10);
+  ctrlPort=(cp>=1024&&cp<=65535)?cp:9090;
+  API="http://127.0.0.1:"+ctrlPort;
+  const mp=parseInt(await sh("sed -n 's/^mixed-port:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "+DIR+"/data/config.yaml 2>/dev/null | head -1"),10);
+  mixedPort=(mp>=1024&&mp<=65535)?mp:7890;
+}
 function fmt(v){v=Number(v)||0;if(v<1024)return Math.round(v)+" B";if(v<1048576)return (v/1024).toFixed(1)+" KB";if(v<1073741824)return (v/1048576).toFixed(1)+" MB";return (v/1073741824).toFixed(2)+" GB";}
 function esc(s){return String(s||"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function applyTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem("tc-theme",t);const b=document.getElementById("themeBtn");if(b)b.textContent=t==="light"?"☀":"☾";}
@@ -186,7 +195,7 @@ function openSubview(s){state.subview=s;if(s==="diag")loadDiagnostics();if(s==="
 function closeSubview(){state.subview="";render();}
 function render(){const v=document.getElementById("view");if(state.subview==="conns")return renderConns(v);if(state.subview==="diag")return renderDiag(v);if(state.tab==="home")return renderHome(v);if(state.tab==="nodes")return renderNodes(v);if(state.tab==="subs")return renderSubs(v);return renderLogs(v);}
 function valErrBanner(){if(!state.valErr)return "";return '<div class="card" style="border:1px solid var(--warn)"><div class="row" style="justify-content:space-between;gap:8px"><div class="grow"><div class="ttl" style="color:var(--warn)">最近配置校验异常</div><div class="sb" style="color:var(--text);margin-top:4px;word-break:break-all">'+esc(state.valErr)+'</div></div><button class="btn ghost" onclick="clearValErr()">清除</button></div></div>';}
-function renderHome(v){const cur=state.current||"未选择";const connected=state.running&&!state.paused;const modeText=state.mode==="global"?"全局代理运行中":state.mode==="direct"?"全局直连运行中":"智能分流接管中";const tetherText={proxy:"共享代理",bypass:"绕过直连",off:"关闭"}[state.tether]||"共享代理";const subText=state.subHours>0?("每 "+state.subHours+" 小时"):"已关闭";v.innerHTML=valErrBanner()+'<div class="hero"><div class="orb '+(connected?"on":"")+'" onclick="toggle()"><div style="display:flex;flex-direction:column;align-items:center"><svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg><div class="lbl">'+(state.running?(state.paused?"已暂停":"已连接"):"点击开启")+'</div></div></div><div class="state">'+(!state.running?"内核未运行":state.paused?"代理已暂停":modeText)+'</div><div class="substate">'+(state.running?(state.paused?"内核运行中 · 当前直连":esc(state.routingText)+" · "+esc(state.tunStack)+" · "+(state.mem?fmt(state.mem):"—")):"点击上方开关启动内核")+'</div><div class="seg">'+["rule","global","direct"].map(m=>'<div class="it '+(!state.paused&&state.mode===m?"on":"")+'" onclick="setMode(\''+m+'\')">'+({rule:"规则",global:"全局",direct:"直连"})[m]+'</div>').join("")+'</div></div>'+'<div class="stats"><div class="stat"><div class="k">↑ 上传</div><div class="v" style="color:var(--cyan)" id="up">0 B/s</div><div class="t" id="upT">累计 0 B</div></div><div class="stat"><div class="k">↓ 下载</div><div class="v" style="color:var(--blue)" id="down">0 B/s</div><div class="t" id="downT">累计 0 B</div></div></div>'+'<div class="row" style="margin-top:8px;gap:8px"><button class="btn ghost" style="flex:1" onclick="openSubview(\'conns\')">活跃连接 ('+state.conns+')</button><button class="btn ghost" style="flex:1" onclick="openSubview(\'diag\')">运行诊断</button></div>'+'<div class="card"><div class="ttl">当前节点</div><div class="big">'+esc(cur)+'</div><div class="row" style="margin-top:6px"><div class="grow muted">'+state.groups.length+' 个策略组 · '+Object.keys(state.nodes).length+' 个节点</div><button class="btn ghost" onclick="flushNetwork()">刷新网络</button></div></div>'+'<div class="card"><div class="ttl">自动化与共享（与 App 双向同步）</div><div class="list" style="margin-top:8px"><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">节点异常自动切换</div><div class="sb">连续失效自动优选节点，全挂自动拉订阅</div></div><button class="btn ghost" onclick="toggleAutoFailover()">'+(state.autoFailover?"已开启":"已关闭")+'</button></div><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">订阅定时自动更新</div><div class="sb">纯模块模式由后台守护静默更新</div></div><button class="btn ghost" onclick="cycleSubHours()">'+subText+'</button></div><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">热点 / USB 共享</div><div class="sb">自动识别热点与 USB 共享网卡</div></div><button class="btn ghost" onclick="cycleTether()">'+tetherText+'</button></div></div></div>'+'<div class="card"><div class="row" style="justify-content:space-between;gap:8px"><button class="btn ghost" style="flex:1" onclick="updateCore()">更新内核</button><button class="btn ghost" style="flex:1" onclick="restartCore()">重启内核</button><button class="btn ghost" style="flex:1" onclick="toggle()">'+(state.running?(state.paused?"恢复":"暂停"):"启动")+'</button></div></div>';pollTraffic();}
+function renderHome(v){const cur=state.current||"未选择";const connected=state.running&&!state.paused;const modeText=state.mode==="global"?"全局代理运行中":state.mode==="direct"?"全局直连运行中":"智能分流接管中";const tetherText={proxy:"共享代理",bypass:"绕过直连",off:"关闭"}[state.tether]||"共享代理";const subText=state.subHours>0?("每 "+state.subHours+" 小时"):"已关闭";v.innerHTML=valErrBanner()+'<div class="hero"><div class="orb '+(connected?"on":"")+'" onclick="toggle()"><div style="display:flex;flex-direction:column;align-items:center"><svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></svg><div class="lbl">'+(state.running?(state.paused?"已暂停":"已连接"):"点击开启")+'</div></div></div><div class="state">'+(!state.running?"内核未运行":state.paused?"代理已暂停":modeText)+'</div><div class="substate">'+(state.running?(state.paused?"内核运行中 · 当前直连":esc(state.routingText)+" · "+esc(state.tunStack)+" · "+(state.mem?fmt(state.mem):"—")):"点击上方开关启动内核")+'</div><div class="seg">'+["rule","global","direct"].map(m=>'<div class="it '+(!state.paused&&state.mode===m?"on":"")+'" onclick="setMode(\''+m+'\')">'+({rule:"规则",global:"全局",direct:"直连"})[m]+'</div>').join("")+'</div></div>'+'<div class="stats"><div class="stat"><div class="k">↑ 上传</div><div class="v" style="color:var(--cyan)" id="up">0 B/s</div><div class="t" id="upT">累计 0 B</div></div><div class="stat"><div class="k">↓ 下载</div><div class="v" style="color:var(--blue)" id="down">0 B/s</div><div class="t" id="downT">累计 0 B</div></div></div>'+'<div class="row" style="margin-top:8px;gap:8px"><button class="btn ghost" style="flex:1" onclick="openSubview(\'conns\')">活跃连接 ('+state.conns+')</button><button class="btn ghost" style="flex:1" onclick="openSubview(\'diag\')">运行诊断</button></div>'+'<div class="card"><div class="ttl">当前节点</div><div class="big">'+esc(cur)+'</div><div class="row" style="margin-top:6px"><div class="grow muted">'+state.groups.length+' 个策略组 · '+Object.keys(state.nodes).length+' 个节点</div><button class="btn ghost" onclick="flushNetwork()">刷新网络</button></div></div>'+'<div class="card"><div class="ttl">自动化与共享（与 App 双向同步）</div><div class="list" style="margin-top:8px"><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">节点异常自动切换</div><div class="sb">连续失效自动优选节点，全挂自动拉订阅</div></div><button class="btn ghost" onclick="toggleAutoFailover()">'+(state.autoFailover?"已开启":"已关闭")+'</button></div><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">订阅定时自动更新</div><div class="sb">纯模块模式由后台守护静默更新</div></div><button class="btn ghost" onclick="cycleSubHours()">'+subText+'</button></div><div class="row" style="justify-content:space-between"><div><div class="nm" style="font-size:12.5px">热点 / USB 共享</div><div class="sb">自动识别热点与 USB 共享网卡</div></div><button class="btn ghost" onclick="cycleTether()">'+tetherText+'</button></div></div></div>'+'<div class="card"><div class="row" style="justify-content:space-between;gap:8px"><button class="btn ghost" style="flex:1" onclick="updateCore()">更新内核</button><button class="btn ghost" style="flex:1" onclick="updateGeo()">更新 Geo</button><button class="btn ghost" style="flex:1" onclick="restartCore()">重启内核</button></div></div>';pollTraffic();}
 function isDirectConn(c){const ch=Array.isArray(c.chains)?c.chains:[];return ch.length>0&&ch[0]==="DIRECT";}
 function renderConns(v){const q=(state.connQ||"").toLowerCase();const raw=state.connList||[];const list=raw.filter(c=>{const direct=isDirectConn(c);if(state.connFilter==="direct"&&!direct)return false;if(state.connFilter==="proxy"&&direct)return false;if(!q)return true;const m=c.metadata||{};const hay=[m.host,m.destinationIP,m.process,m.processPath,c.rule,c.rulePayload,(c.chains||[]).join(" ")].join(" ").toLowerCase();return hay.indexOf(q)>=0;}).slice(0,80);v.innerHTML='<div class="row" style="margin-top:10px;gap:8px"><button class="btn ghost" onclick="closeSubview()">← 返回</button><div class="grow"><div style="font-size:15px;font-weight:700">活跃连接</div><div class="muted">共 '+raw.length+' 条 · 内存 '+(state.mem?fmt(state.mem):"—")+'</div></div><button class="btn ghost" onclick="loadConns()">刷新</button><button class="btn ghost" onclick="closeAllConns()">全断</button></div>'+'<div style="margin-top:10px"><input placeholder="搜索域名 / IP / 应用 / 规则" value="'+esc(state.connQ)+'" oninput="state.connQ=this.value;render()"></div>'+'<div class="chips">'+[["all","全部 ("+raw.length+")"],["proxy","代理 ("+raw.filter(c=>!isDirectConn(c)).length+")"],["direct","直连 ("+raw.filter(c=>isDirectConn(c)).length+")"]].map(([k,l])=>'<div class="chip '+(state.connFilter===k?"on":"")+'" onclick="state.connFilter=\''+k+'\';render()">'+l+'</div>').join("")+'</div>'+'<div class="list">'+(list.length?list.map(c=>{const m=c.metadata||{};const host=(m.host||m.destinationIP||"未知目标")+(m.destinationPort?(":"+m.destinationPort):"");const proc=m.process||"";const ch=(c.chains||[]).slice().reverse().join(" → ");const rule=(c.rule||"")+(c.rulePayload?("("+c.rulePayload+")"):"");const direct=isDirectConn(c);return '<div class="item"><div class="grow"><div class="nm">'+esc(host)+'</div><div class="sb">'+(proc?esc(proc)+' · ':'')+esc((m.network||"").toUpperCase())+' · '+esc(rule||'—')+'</div><div class="sb">'+esc(ch)+' · ↑'+fmt(c.upload)+' ↓'+fmt(c.download)+'</div></div><div class="badge '+(direct?'g':'')+'">'+(direct?'直连':'代理')+'</div><button class="btn ghost" onclick="closeConn(\''+encodeURIComponent(c.id||"")+'\')">断开</button></div>';}).join(""):'<div class="empty">'+(state.running?'暂无匹配的活跃连接':'内核未运行')+'</div>')+'</div>';}
 function renderDiag(v){v.innerHTML='<div class="row" style="margin-top:10px;gap:8px"><button class="btn ghost" onclick="closeSubview()">← 返回</button><div class="grow"><div style="font-size:15px;font-weight:700">运行诊断</div><div class="muted">内核 · 路由 · 冲突 · 校验</div></div><button class="btn ghost" onclick="loadDiagnostics()">刷新</button><button class="btn" onclick="copyDiag()">复制报告</button></div>'+(state.diagLoading?'<div class="empty">正在采集诊断信息…</div>':'<div class="card"><div class="list" style="margin-top:0">'+(state.diagRows.map(([k,val])=>'<div class="row" style="justify-content:space-between;align-items:flex-start;padding:6px 0;border-bottom:1px solid var(--line)"><div class="muted" style="flex:0 0 38%;font-size:12px">'+esc(k)+'</div><div style="flex:1;text-align:right;font-size:12px;word-break:break-all">'+esc(val)+'</div></div>').join("")||'<div class="empty">点击刷新开始诊断</div>')+'</div></div>')+'<div class="card"><div class="ttl">排查提示</div><div class="sb" style="margin-top:6px;line-height:1.65">· 出站路由正常为「标记跟随系统默认路由（零延迟）」，极少数旧系统会自动回退显式绑定网卡<br>· TUN 协议栈推荐 Mixed 或 gVisor<br>· 与 ADBlocker 共存时建议设为「仅自选应用」或排除微信、抖音与 TunClash<br>· 复制的排查报告不含订阅链接与节点凭据</div></div>';}
@@ -212,8 +221,48 @@ function linkToClash(link){
     const net=j.net||"tcp";
     const p=["name: "+ysq(nm),"type: vmess","server: "+ysq(j.add),"port: "+portOf(j.port),"uuid: "+ysq(j.id),"alterId: "+(parseInt(j.aid||"0",10)||0),"cipher: "+ysq(j.scy||"auto"),"udp: true"];
     if(j.tls==="tls"){p.push("tls: true");if(j.sni||j.host)p.push("servername: "+ysq(j.sni||j.host));}
-    p.push("network: "+ysq(net));
-    if(net==="ws")p.push("ws-opts: { path: "+ysq(j.path||"/")+", headers: { Host: "+ysq(j.host||j.add)+" } }");
+    if(net==="httpupgrade"){p.push("network: 'ws'","ws-opts: { path: "+ysq(j.path||"/")+", v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true, headers: { Host: "+ysq(j.host||j.add)+" } }");}
+    else{p.push("network: "+ysq(net));if(net==="ws")p.push("ws-opts: { path: "+ysq(j.path||"/")+", headers: { Host: "+ysq(j.host||j.add)+" } }");}
+    return "- { "+p.join(", ")+" }";
+  }
+  if(scheme==="wireguard"||scheme==="wg"){
+    const atW=noFrag.lastIndexOf("@"); if(atW<0)return null;
+    const priv=decodeURIComponent(noFrag.slice(0,atW)).trim();
+    const hpW=noFrag.slice(atW+1).split("/")[0].split("?")[0];
+    let wHost=hpW,wPort=51820;
+    if(hpW.charAt(0)==="["){const rb=hpW.indexOf("]");if(rb<0)return null;wHost=hpW.slice(1,rb);wPort=parseInt(hpW.slice(rb+2),10)||51820;}
+    else if(hpW.indexOf(":")>=0){const idx=hpW.lastIndexOf(":");wHost=hpW.slice(0,idx);wPort=parseInt(hpW.slice(idx+1),10)||51820;}
+    const qw=qsp(noFrag);
+    const pub=(qw.publickey||qw.publicKey||qw["peer-public-key"]||"").trim();
+    if(!wHost||!priv||!pub||JUNK.test(name||""))return null;
+    const addrs=(qw.address||qw.ip||"").split(",").map(function(x){return x.trim().split("/")[0];}).filter(Boolean);
+    const ip4=addrs.find(function(x){return x.indexOf(":")<0;})||"172.16.0.2";
+    const ip6=addrs.find(function(x){return x.indexOf(":")>=0;});
+    const p=["name: "+ysq(name||(wHost+":"+wPort)),"type: wireguard","server: "+ysq(wHost),"port: "+wPort,"ip: "+ysq(ip4),"private-key: "+ysq(priv),"public-key: "+ysq(pub),"udp: true"];
+    if(ip6)p.push("ipv6: "+ysq(ip6));
+    const psk=(qw.presharedkey||qw.psk||qw["pre-shared-key"]||"").trim();
+    if(psk)p.push("pre-shared-key: "+ysq(psk));
+    const mtu=parseInt(qw.mtu||"",10);
+    if(mtu>=576&&mtu<=9000)p.push("mtu: "+mtu);
+    return "- { "+p.join(", ")+" }";
+  }
+  if(scheme==="naive+https"||scheme==="naive+quic"||scheme==="naive"){
+    const atN=noFrag.lastIndexOf("@"); if(atN<0)return null;
+    const credN=noFrag.slice(0,atN);
+    const ci=credN.indexOf(":");
+    const nu=decodeURIComponent(ci>=0?credN.slice(0,ci):credN);
+    const np=decodeURIComponent(ci>=0?credN.slice(ci+1):"");
+    const hpN=noFrag.slice(atN+1).split("/")[0].split("?")[0];
+    let nHost=hpN,nPort=443;
+    if(hpN.charAt(0)==="["){const rb=hpN.indexOf("]");if(rb<0)return null;nHost=hpN.slice(1,rb);nPort=parseInt(hpN.slice(rb+2),10)||443;}
+    else if(hpN.indexOf(":")>=0){const idx=hpN.lastIndexOf(":");nHost=hpN.slice(0,idx);nPort=parseInt(hpN.slice(idx+1),10)||443;}
+    if(!nHost||JUNK.test(name||""))return null;
+    const qn=qsp(noFrag);
+    const p=["name: "+ysq(name||(nHost+":"+nPort)),"type: naive","server: "+ysq(nHost),"port: "+nPort];
+    if(nu)p.push("username: "+ysq(nu));
+    if(np)p.push("password: "+ysq(np));
+    if(qn.sni||qn.peer)p.push("sni: "+ysq(qn.sni||qn.peer));
+    if(qn.insecure==="1"||qn.allowInsecure==="1")p.push("skip-cert-verify: true");
     return "- { "+p.join(", ")+" }";
   }
   if(scheme==="socks5"||scheme==="socks5h"||scheme==="socks"){
@@ -245,17 +294,21 @@ function linkToClash(link){
   if(!host||JUNK.test(name||""))return null;
   const nm2=name||(host+":"+port);
   if(scheme==="vless"){
-    const p=["name: "+ysq(nm2),"type: vless","server: "+ysq(host),"port: "+port,"uuid: "+ysq(cred),"udp: true","network: "+ysq(q.type||"tcp")];
+    const vtype=(q.type||"tcp").toLowerCase();
+    const p=["name: "+ysq(nm2),"type: vless","server: "+ysq(host),"port: "+port,"uuid: "+ysq(cred),"udp: true","network: "+ysq(vtype==="httpupgrade"?"ws":vtype)];
     if(q.security==="tls"||q.security==="reality"){p.push("tls: true");if(q.sni||q.host)p.push("servername: "+ysq(q.sni||q.host));if(q.fp)p.push("client-fingerprint: "+ysq(q.fp));if(q.security==="reality")p.push("reality-opts: { public-key: "+ysq(q.pbk||"")+", short-id: "+ysq(q.sid||"")+" }");}
     if(q.flow)p.push("flow: "+ysq(q.flow));
-    if((q.type||"")==="ws")p.push("ws-opts: { path: "+ysq(q.path||"/")+", headers: { Host: "+ysq(q.host||host)+" } }");
+    if(vtype==="ws")p.push("ws-opts: { path: "+ysq(q.path||"/")+", headers: { Host: "+ysq(q.host||host)+" } }");
+    if(vtype==="httpupgrade")p.push("ws-opts: { path: "+ysq(q.path||"/")+", v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true, headers: { Host: "+ysq(q.host||host)+" } }");
     if(insecure)p.push("skip-cert-verify: true");
     return "- { "+p.join(", ")+" }";
   }
   if(scheme==="trojan"){
+    const ttype=(q.type||"tcp").toLowerCase();
     const p=["name: "+ysq(nm2),"type: trojan","server: "+ysq(host),"port: "+port,"password: "+ysq(cred),"udp: true"];
     if(q.sni)p.push("sni: "+ysq(q.sni));
-    if(q.type==="ws")p.push("network: ws","ws-opts: { path: "+ysq(q.path||"/")+", headers: { Host: "+ysq(q.host||host)+" } }");
+    if(ttype==="ws")p.push("network: ws","ws-opts: { path: "+ysq(q.path||"/")+", headers: { Host: "+ysq(q.host||host)+" } }");
+    if(ttype==="httpupgrade")p.push("network: ws","ws-opts: { path: "+ysq(q.path||"/")+", v2ray-http-upgrade: true, v2ray-http-upgrade-fast-open: true, headers: { Host: "+ysq(q.host||host)+" } }");
     if(insecure)p.push("skip-cert-verify: true");
     return "- { "+p.join(", ")+" }";
   }
@@ -263,6 +316,10 @@ function linkToClash(link){
     const p=["name: "+ysq(nm2),"type: hysteria2","server: "+ysq(host),"port: "+port,"password: "+ysq(decodeURIComponent(cred))];
     if(q.sni)p.push("sni: "+ysq(q.sni));
     if(q.obfs){p.push("obfs: "+ysq(q.obfs));if(q["obfs-password"])p.push("obfs-password: "+ysq(q["obfs-password"]));}
+    const mp=(q.mport||q.ports||"").replace(/\s+/g,"");
+    if(mp&&/^[0-9,-]+$/.test(mp))p.push("ports: "+ysq(mp));
+    const hi=parseInt(q["hop-interval"]||q.hopInterval||"",10);
+    if(hi>0)p.push("hop-interval: "+hi);
     if(insecure)p.push("skip-cert-verify: true");
     return "- { "+p.join(", ")+" }";
   }
@@ -347,6 +404,7 @@ async function pickGroup(n){window.__g=decodeURIComponent(n);render();}
 async function selectNode(g,n){await api("/proxies/"+g,"PUT",JSON.stringify({name:decodeURIComponent(n)}));await closeProxyConns();toast("已切换节点");setTimeout(()=>refresh().then(render),450);}
 async function speedTest(){const g=state.groups.find(x=>x.name===window.__g)||state.groups[0];if(!g)return;toast("测速中…");const r=await api("/group/"+encodeURIComponent(g.name)+"/delay?url="+encodeURIComponent("https://www.gstatic.com/generate_204")+"&timeout=8000","GET",undefined,14);if(!r){toast("测速失败");return;}for(const k in r)if(state.nodes[k])state.nodes[k].history=[{delay:r[k]}];const alive=Object.keys(r).filter(k=>r[k]>0).sort((a,b)=>r[a]-r[b]);toast(alive.length?("完成："+alive.length+" 个可用 · 最快 "+r[alive[0]]+"ms"):"全部超时");setTimeout(()=>refresh().then(render),400);}
 async function updateCore(){toast("检查更新…");await sh("nohup sh "+DIR+"/update_core.sh >/dev/null 2>&1 &");for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,3000));const t=await sh("tail -n 2 "+DIR+"/logs/update.log 2>/dev/null");if(t){toast(t.trim().split("\n").pop());if(/updated to|already latest|failed/.test(t))break;}}refresh().then(render);}
+async function updateGeo(){toast("正在更新 Geo 规则库…");await sh("nohup sh "+DIR+"/update_geo.sh >/dev/null 2>&1 &");for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,2500));const t=await sh("tail -n 2 "+DIR+"/logs/update_geo.log 2>/dev/null");if(t){const last=t.trim().split("\n").pop();toast(last==="geo updated"?"GeoIP / GeoSite 规则库已更新":last);if(/geo updated|failed/.test(t))break;}}refresh().then(render);}
 async function downloadSubSafe(u,idx,k){
   const tmp=DIR+"/data/sub"+idx+".tmp";
   const dst=DIR+"/data/sub"+idx+".yaml";
@@ -413,7 +471,7 @@ async function loadDiagnostics(){
     const tLabel={bypass:"绕过直连 (bypass)",off:"关闭 (off)"}[kv.tmode]||"共享代理 (proxy)";
     const tif=(kv.tif||"").replace(/,+$/,"");
     const abdRow=kv.abd!=="running"?"无":(kv.abdscope==="all"?"ADBlocker 运行中（全局过滤中 · 建议改为自选应用或排除微信/抖音/TunClash）":"ADBlocker 运行中（兼容共存）");
-    const portRow=kv.portchk&&kv.portchk.indexOf("port_conflict:")===0?("端口 "+kv.portchk.slice(14)+" 已被占用（请先关闭其他代理）"):"正常（7890 / 9090 可用）";
+    const portRow=kv.portchk&&kv.portchk.indexOf("port_conflict:")===0?("端口 "+kv.portchk.slice(14)+" 已被占用（请先关闭其他代理）"):("正常（"+mixedPort+" / "+ctrlPort+" 可用）");
     state.diagRows=[
       ["模块版本",kv.mod||"—"],
       ["内核版本",state.version||kv.core||"—"],

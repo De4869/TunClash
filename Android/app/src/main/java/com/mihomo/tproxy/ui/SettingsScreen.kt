@@ -31,22 +31,27 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FilterAlt
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Troubleshoot
@@ -77,8 +82,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -90,6 +98,8 @@ import com.mihomo.tproxy.BuildConfig
 import com.mihomo.tproxy.HandoffNotifier
 import com.mihomo.tproxy.HandoffOverlay
 import com.mihomo.tproxy.core.BackgroundKeepAlive
+import com.mihomo.tproxy.core.BackupManager
+import com.mihomo.tproxy.core.ConfigComposer
 import com.mihomo.tproxy.core.WifiPolicy
 import com.mihomo.tproxy.core.AutomationGate
 import com.mihomo.tproxy.vm.SettingsViewModel
@@ -241,7 +251,43 @@ fun SettingsCategoryScreen(
     var showAppUpdate by remember { mutableStateOf(false) }
     var showIpv6Warning by remember { mutableStateOf(false) }
     var showTlsWarning by remember { mutableStateOf(false) }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var pendingImportEncrypted by remember { mutableStateOf<String?>(null) }
+    var lanIp by remember { mutableStateOf("") }
     val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val json = pendingExportJson
+        pendingExportJson = null
+        if (uri == null || json == null) return@rememberLauncherForActivityResult
+        val ok = runCatching {
+            ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: error("无法打开写入目标")
+            true
+        }.getOrDefault(false)
+        vm.emitMessage(if (ok) "配置备份已导出" else "导出备份失败，请重试")
+    }
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val raw = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        }.getOrNull()
+        if (raw.isNullOrBlank()) {
+            vm.emitMessage("无法读取备份文件")
+            return@rememberLauncherForActivityResult
+        }
+        if (BackupManager.isEncrypted(raw)) {
+            pendingImportEncrypted = raw
+        } else {
+            vm.importBackup(raw, "")
+        }
+    }
     var allowExternalControl by remember { mutableStateOf(AutomationGate.isEnabled(ctx)) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
     var ssidReadAttempted by remember { mutableStateOf(false) }
@@ -300,6 +346,11 @@ fun SettingsCategoryScreen(
 
     LaunchedEffect(update.appUpdateVersion) {
         if (update.appUpdateVersion.isNotBlank()) showAppUpdate = true
+    }
+
+    LaunchedEffect(group, s.allowLan) {
+        if (group == "core") vm.refreshGeoSummary()
+        if (group == "network") lanIp = vm.lanIpv4Address()
     }
 
     LaunchedEffect(s.wifiPolicyEnabled) {
@@ -394,6 +445,17 @@ fun SettingsCategoryScreen(
                         )
                     }
                     ExpressiveListItem(
+                        title = "更新 Geo 规则库",
+                        subtitle = if (update.updatingGeo) {
+                            "下载并校验 GeoIP / GeoSite 中 ${update.geoUpdateProgress}%"
+                        } else {
+                            update.geoSummary.ifBlank { "GeoIP 与 GeoSite 规则库 · 点击在线更新" }
+                        },
+                        leadingIcon = Icons.Rounded.Public,
+                        position = ExpressiveItemPosition.MIDDLE,
+                        onClick = { if (!update.updatingGeo) vm.updateGeoDatabases() }
+                    )
+                    ExpressiveListItem(
                         title = "活跃连接",
                         subtitle = if (core.coreRunning) {
                             val mem = if (conns.memoryBytes > 0L) " · 内存 ${fmtBytes(conns.memoryBytes)}" else ""
@@ -467,6 +529,22 @@ fun SettingsCategoryScreen(
                                 containerColor = if (ignoringBattery) status.okContainer else cs.surfaceContainerHighest,
                                 contentColor = if (ignoringBattery) status.onOkContainer else cs.onSurfaceVariant
                             )
+                        }
+                    )
+                    ExpressiveListItem(
+                        title = "导出配置备份",
+                        subtitle = "支持含订阅完整备份、脱敏备份及可选密码加密",
+                        leadingIcon = Icons.Rounded.Backup,
+                        position = ExpressiveItemPosition.MIDDLE,
+                        onClick = { dialog = "export_backup" }
+                    )
+                    ExpressiveListItem(
+                        title = "导入恢复备份",
+                        subtitle = "从 JSON 备份文件恢复设置、规则与订阅",
+                        leadingIcon = Icons.Rounded.Download,
+                        position = ExpressiveItemPosition.MIDDLE,
+                        onClick = {
+                            importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                         }
                     )
                     ExpressiveListItem(
@@ -626,6 +704,37 @@ fun SettingsCategoryScreen(
                         leadingIcon = Icons.Rounded.WifiTethering,
                         position = ExpressiveItemPosition.MIDDLE,
                         onClick = { dialog = "tether" }
+                    )
+                    val safeMixed = ConfigComposer.safeMixedPort(s)
+                    val lanEndpoint = if (lanIp.isNotBlank()) "$lanIp:$safeMixed" else "本机IP:$safeMixed"
+                    ExpressiveListItem(
+                        title = "允许局域网连接",
+                        subtitle = if (s.allowLan) {
+                            "HTTP / SOCKS5：$lanEndpoint（点此复制 · 控制器仅限本机）"
+                        } else {
+                            "仅本机可用（127.0.0.1:$safeMixed）· 开启后可供局域网设备连接"
+                        },
+                        leadingIcon = Icons.Rounded.Lan,
+                        position = ExpressiveItemPosition.MIDDLE,
+                        onClick = if (s.allowLan && lanIp.isNotBlank()) {
+                            {
+                                clipboard.setText(AnnotatedString(lanEndpoint))
+                                vm.emitMessage("已复制局域网代理地址：$lanEndpoint")
+                            }
+                        } else null,
+                        trailing = {
+                            ExpressiveSwitch(
+                                checked = s.allowLan,
+                                onCheckedChange = { vm.applySettings(s.copy(allowLan = it)) }
+                            )
+                        }
+                    )
+                    ExpressiveListItem(
+                        title = "混合代理端口",
+                        subtitle = "HTTP / SOCKS5 混合端口：$safeMixed（默认 7890）",
+                        leadingIcon = Icons.Rounded.SettingsEthernet,
+                        position = ExpressiveItemPosition.MIDDLE,
+                        onClick = { dialog = "mixedport" }
                     )
                     ExpressiveListItem(
                         title = "DNS 服务器",
@@ -994,6 +1103,42 @@ fun SettingsCategoryScreen(
         }
     }
 
+    if (dialog == "mixedport") {
+        MixedPortDialog(
+            current = ConfigComposer.safeMixedPort(s),
+            controllerPort = ConfigComposer.safeControllerPort(s),
+            onDismiss = { dialog = null },
+            onApply = { port ->
+                vm.applySettings(s.copy(mixedPort = port))
+                dialog = null
+            }
+        )
+    }
+
+    if (dialog == "export_backup") {
+        BackupExportDialog(
+            onDismiss = { dialog = null },
+            onConfirm = { includeProfiles, password ->
+                pendingExportJson = vm.exportBackup(includeProfiles, password)
+                dialog = null
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                val suffix = if (includeProfiles) "full" else "settings"
+                exportBackupLauncher.launch("TunClash-backup-$suffix-$stamp.json")
+            }
+        )
+    }
+
+    pendingImportEncrypted?.let { encryptedJson ->
+        BackupPasswordDialog(
+            onDismiss = { pendingImportEncrypted = null },
+            onConfirm = { pwd ->
+                val raw = encryptedJson
+                pendingImportEncrypted = null
+                vm.importBackup(raw, pwd)
+            }
+        )
+    }
+
     if (dialog == "ads") {
         AdSourcesDialog(s, vm) { dialog = null }
     }
@@ -1137,6 +1282,152 @@ fun SettingsCategoryScreen(
             { dialog = null }
         ) { vm.applySettings(s.copy(logLevel = it)) }
     }
+}
+
+@Composable
+private fun MixedPortDialog(
+    current: Int,
+    controllerPort: Int,
+    onDismiss: () -> Unit,
+    onApply: (Int) -> Unit
+) {
+    var text by remember(current) { mutableStateOf(current.toString()) }
+    val parsed = text.trim().toIntOrNull()
+    val error = when {
+        parsed == null -> "请输入 1024–65535 之间的整数端口"
+        parsed !in 1024..65535 -> "端口范围需在 1024–65535 之间"
+        parsed == 1053 -> "1053 为内置 DNS 端口，不可占用"
+        parsed == controllerPort -> "不能与当前控制端口 ($controllerPort) 相同"
+        else -> null
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("混合代理端口") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) text = it },
+                singleLine = true,
+                isError = error != null,
+                placeholder = { Text("7890") },
+                supportingText = {
+                    Text(error ?: "同时提供 HTTP 与 SOCKS5 代理；修改后运行中的内核会自动重启以重新监听")
+                },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                enabled = error == null && parsed != null,
+                onClick = { parsed?.let(onApply) }
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun BackupExportDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (includeProfiles: Boolean, password: String) -> Unit
+) {
+    var includeProfiles by remember { mutableStateOf(true) }
+    var password by remember { mutableStateOf("") }
+    val cs = MaterialTheme.colorScheme
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("导出配置备份") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "选择导出范围（控制密钥不会写入备份文件）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = cs.onSurfaceVariant
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        true to "完整备份（包含设置、规则与订阅链接）",
+                        false to "仅设置与规则（脱敏，不含订阅与节点）"
+                    ).forEach { (inc, label) ->
+                        val selected = includeProfiles == inc
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) cs.primaryContainer else cs.surfaceContainerLow)
+                                .clickable { includeProfiles = inc }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (selected) cs.onPrimaryContainer else cs.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selected) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = cs.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("备份密码（可选）") },
+                    placeholder = { Text("留空则明文 JSON；填写将用 AES-256 加密") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(includeProfiles, password) }) { Text("选择保存位置") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun BackupPasswordDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("输入备份密码") },
+        text = {
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("密码") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                supportingText = { Text("此备份文件已加密，请输入导出时设置的密码") },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(enabled = password.isNotBlank(), onClick = { onConfirm(password) }) { Text("解锁并恢复") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable

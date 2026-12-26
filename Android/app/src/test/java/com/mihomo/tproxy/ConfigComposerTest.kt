@@ -548,6 +548,79 @@ rules:
         assertTrue(out.contains("skip-cert-verify: true"))
     }
 
+    @Test
+    fun lanSharingAndCustomPortsKeepControllerOnLoopback() {
+        val custom = settings.copy(allowLan = true, mixedPort = 7892, controllerPort = 9095)
+        val out = ConfigComposer.compose(clashSub, custom)
+        assertTrue(out.contains("mixed-port: 7892"))
+        assertTrue(out.contains("allow-lan: true"))
+        assertTrue(out.contains("bind-address: \"*\""))
+        assertTrue(out.contains("external-controller: 127.0.0.1:9095"))
+        assertFalse(out.contains("external-controller: 0.0.0.0"))
+        assertNoDuplicateTopLevelKeys(out)
+
+        // Controller port colliding with mixed port is sanitized automatically.
+        val colliding = settings.copy(mixedPort = 9090, controllerPort = 9090)
+        val out2 = ConfigComposer.compose(clashSub, colliding)
+        assertTrue(out2.contains("mixed-port: 9090"))
+        assertTrue(out2.contains("external-controller: 127.0.0.1:9091"))
+    }
+
+    @Test
+    fun modernV11936ShareLinksParseCleanly() {
+        val vmessHuJson = """{"v":"2","ps":"VMess-HU","add":"vm.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"httpupgrade","host":"cdn.example.com","path":"/up","tls":"tls","sni":"cdn.example.com"}"""
+        val raw = listOf(
+            "hysteria2://hypass@hy.example.com:443?sni=hy.example.com&mport=20000-50000&hop-interval=30#HY2-Hop",
+            "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?security=tls&sni=vl.example.com&type=httpupgrade&path=%2Fhu&host=vl.example.com#VLESS-HU",
+            "trojan://trpass@tr.example.com:443?sni=tr.example.com&type=httpupgrade&path=%2Ftrhu&host=tr.example.com#Trojan-HU",
+            "vmess://" + Base64.getEncoder().encodeToString(vmessHuJson.toByteArray()),
+            "wireguard://cHJpdmF0ZWtleQ==@wg.example.com:51820?publickey=cHVibGlja2V5&address=10.0.0.2/32,fd00::2/128&mtu=1280&reserved=1,2,3#WG-Node",
+            "naive+https://alice:s3cr3t@nv.example.com:443?sni=nv.example.com#Naive-Node"
+        ).joinToString("\n")
+        assertTrue(ShareLinks.looksLikeLinks(raw))
+        assertEquals(6, ConfigComposer.nodeCount(raw))
+        val out = ConfigComposer.compose(raw, settings)
+        assertTrue(out.contains("ports: \"20000-50000\""))
+        assertTrue(out.contains("hop-interval: 30"))
+        assertTrue(out.contains("v2ray-http-upgrade: true"))
+        assertTrue(out.contains("type: wireguard"))
+        assertTrue(out.contains("ip: \"10.0.0.2\""))
+        assertTrue(out.contains("ipv6: \"fd00::2\""))
+        assertTrue(out.contains("reserved: [1, 2, 3]"))
+        assertTrue(out.contains("type: naive"))
+        assertTrue(out.contains("username: \"alice\""))
+        assertTrue(out.contains("password: \"s3cr3t\""))
+    }
+
+    @Test
+    fun offlineSnapshotAndZeroTunProbeConfigWork() {
+        val composed = ConfigComposer.compose(clashSub, settings)
+        val (groups, nodes) = ConfigComposer.offlineSnapshot(
+            composed,
+            overrides = mapOf("PROXY" to "JP 日本 01")
+        )
+        assertEquals(2, nodes.size)
+        assertEquals(1, groups.size)
+        assertEquals("PROXY", groups[0].name)
+        assertEquals("Selector", groups[0].type)
+        assertEquals("JP 日本 01", groups[0].now)
+
+        val probe = ConfigComposer.toProbeConfig(
+            yaml = composed,
+            controllerPort = 19091,
+            mixedPort = 17891,
+            secret = "probe-sec",
+            uplinkInterface = "wlan0"
+        )
+        assertNoDuplicateTopLevelKeys(probe)
+        assertTrue(probe.contains("external-controller: 127.0.0.1:19091"))
+        assertTrue(probe.contains("mixed-port: 17891"))
+        assertTrue(probe.contains("tun:\n  enable: false"))
+        assertTrue(probe.contains("dns:\n  enable: false"))
+        assertTrue(probe.contains("interface-name: \"wlan0\""))
+        assertFalse(probe.contains("lazy: false"))
+    }
+
     private fun dump(name: String, content: String) {
         val dir = File("build/test-configs").apply { mkdirs() }
         File(dir, name).writeText(content)

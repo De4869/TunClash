@@ -1,6 +1,8 @@
 package com.mihomo.tproxy.data
 
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -21,7 +23,7 @@ data class SubResult(
 
 object SubFetcher {
 
-    private const val UA = "clash-verge/v2.0.3"
+    const val DEFAULT_UA = "clash.meta/v1.19.36 (TunClash)"
 
     /** Accepts any server certificate. Only used when the user opts in (self-signed / intranet). */
     private val insecureSocketFactory: SSLSocketFactory by lazy {
@@ -36,15 +38,38 @@ object SubFetcher {
 
     private val insecureHostnameVerifier = HostnameVerifier { _, _ -> true }
 
-    fun fetch(url: String, timeoutMs: Int = 20000, insecure: Boolean = false): SubResult {
+    fun fetch(
+        url: String,
+        timeoutMs: Int = 20000,
+        insecure: Boolean = false,
+        proxyPort: Int? = null
+    ): SubResult {
+        if (proxyPort != null && proxyPort in 1024..65535) {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort))
+            val viaProxy = runCatching {
+                fetchOnce(url, minOf(timeoutMs, 7000), timeoutMs, insecure, proxy)
+            }
+            if (viaProxy.isSuccess) return viaProxy.getOrThrow()
+        }
+        return fetchOnce(url, timeoutMs, timeoutMs, insecure, null)
+    }
+
+    private fun fetchOnce(
+        url: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        insecure: Boolean,
+        proxy: Proxy?
+    ): SubResult {
         var current = url.trim()
         var redirects = 0
         while (redirects < 6) {
-            val c = (URL(current).openConnection() as HttpURLConnection).apply {
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
+            val u = URL(current)
+            val c = ((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", UA)
+                setRequestProperty("User-Agent", DEFAULT_UA)
                 setRequestProperty("Accept", "*/*")
                 if (insecure && this is HttpsURLConnection) {
                     sslSocketFactory = insecureSocketFactory
