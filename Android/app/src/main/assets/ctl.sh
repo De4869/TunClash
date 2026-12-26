@@ -109,22 +109,23 @@ port_owner() {
   p="$1"
   line=""
   if command -v ss >/dev/null 2>&1; then
-    line=$(ss -tlnp 2>/dev/null | grep -E "(:|\\.)${p}[[:space:]]" | head -n 1)
-  fi
-  if [ -z "$line" ] && command -v netstat >/dev/null 2>&1; then
-    line=$(netstat -tlnp 2>/dev/null | grep -E "(:|\\.)${p}[[:space:]]" | head -n 1)
+    line=$(ss -tlnp 2>/dev/null | grep -E "^LISTEN[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]*:${p}[[:space:]]" | head -n 1)
+  elif command -v netstat >/dev/null 2>&1; then
+    # Android toybox netstat -l still prints TIME_WAIT/ESTABLISHED sockets: require LISTEN on local addr.
+    line=$(netstat -tlnp 2>/dev/null | grep -E "^tcp6?[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]*:${p}[[:space:]]+[^[:space:]]+[[:space:]]+LISTEN[[:space:]]" | head -n 1)
+  else
+    hex=$(printf '%04X' "$p" 2>/dev/null)
+    if [ -n "$hex" ] && grep -qiE "^[[:space:]]*[0-9]+:[[:space:]]*[0-9A-F]+:${hex}[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+      printf '其他进程'
+      return 0
+    fi
   fi
   if [ -n "$line" ]; then
     proc=$(printf '%s' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
     if [ -z "$proc" ]; then
-      proc=$(printf '%s' "$line" | sed -n 's/.*[[:space:]]\([0-9][0-9]*\/[^[:space:]]*\).*/\1/p')
+      proc=$(printf '%s' "$line" | sed -n 's/.*[[:space:]]LISTEN[[:space:]]\+\([0-9][0-9]*\/[^[:space:]]*\).*/\1/p')
     fi
     printf '%s' "${proc:-其他进程}"
-    return 0
-  fi
-  hex=$(printf '%04X' "$p" 2>/dev/null)
-  if [ -n "$hex" ] && grep -qiE "^[[:space:]]*[0-9]+:[[:space:]]*[0-9A-F]+:${hex}[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-    printf '其他进程'
     return 0
   fi
   return 1
