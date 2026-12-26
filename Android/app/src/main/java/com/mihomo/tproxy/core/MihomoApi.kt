@@ -138,6 +138,9 @@ class MihomoApi(var secret: String = "mihomo-tproxy", var port: Int = 9090) {
     fun setFindProcessMode(mode: String): Boolean =
         request("PATCH", "/configs", JSONObject().put("find-process-mode", mode).toString(), 4000)
 
+    fun setLogLevel(level: String): Boolean =
+        request("PATCH", "/configs", "{\"log-level\":\"" + esc(level) + "\"}")
+
     fun setMode(mode: String): Boolean =
         request("PATCH", "/configs", "{\"mode\":\"" + mode + "\"}")
 

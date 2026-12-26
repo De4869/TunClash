@@ -6,7 +6,6 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import com.mihomo.tproxy.data.ProfileRepository
 import com.mihomo.tproxy.data.SettingsRepository
-import com.mihomo.tproxy.data.Store
 import com.mihomo.tproxy.model.Profile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,13 +32,19 @@ class SettingsRepositoryTest {
     @Test
     fun migratesLegacySharedPreferencesIntoDataStore() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val legacy = Store(ctx)
-        legacy.secret = "legacy-secret-99"
-        legacy.settings = legacy.settings.copy(mode = "global", ipv6 = true, themeMode = "dark")
-        legacy.paused = true
-        legacy.saveTrafficTotals(1024L, 2048L)
-        legacy.upsert(Profile(id = "p1", name = "Airport A", kind = "url", url = "https://example.com/sub", nodeCount = 12))
-        legacy.activeId = "p1"
+        ctx.getSharedPreferences("mihomo_store", Context.MODE_PRIVATE).edit()
+            .clear()
+            .putString("secret", "legacy-secret-99")
+            .putString("settings", """{"mode":"global","ipv6":true,"themeMode":"dark"}""")
+            .putBoolean("paused", true)
+            .putLong("traffic_up_total", 1024L)
+            .putLong("traffic_down_total", 2048L)
+            .putString(
+                "profiles",
+                """[{"id":"p1","name":"Airport A","kind":"url","url":"https://example.com/sub","content":"","updatedAt":0,"upload":0,"download":0,"total":0,"expire":0,"nodeCount":12}]"""
+            )
+            .putString("active", "p1")
+            .commit()
 
         val dsFile = File(tmp.newFolder(), "migrated.preferences_pb")
         val ds = PreferenceDataStoreFactory.create(
@@ -101,5 +106,27 @@ class SettingsRepositoryTest {
         assertEquals("AWAvenue", settingsRepo.settings.value.adSources.first().name)
         profileRepo.removeAdSource(0)
         assertEquals(0, settingsRepo.settings.value.adSources.size)
+    }
+
+    @Test
+    fun logLevelDefaultsToWarningAndMigratesLegacyInfoOnce() {
+        val fresh = SettingsRepository.decodeSettings("{}", "sec")
+        assertEquals("warning", fresh.logLevel)
+
+        // Legacy schema 1 JSON with default "info" migrates to "warning".
+        val legacyInfo = SettingsRepository.decodeSettings("""{"mode":"rule","logLevel":"info"}""", "sec")
+        assertEquals("warning", legacyInfo.logLevel)
+        assertTrue(SettingsRepository.needsSettingsMigration("""{"mode":"rule","logLevel":"info"}"""))
+
+        // Explicit "info" on schema 2 is preserved.
+        val schema2Info = SettingsRepository.decodeSettings(
+            """{"settingsSchema":2,"mode":"rule","logLevel":"info"}""",
+            "sec"
+        )
+        assertEquals("info", schema2Info.logLevel)
+
+        val encoded = SettingsRepository.encodeSettings(schema2Info)
+        assertTrue(encoded.contains("\"settingsSchema\":2"))
+        assertEquals("info", SettingsRepository.decodeSettings(encoded, "sec").logLevel)
     }
 }

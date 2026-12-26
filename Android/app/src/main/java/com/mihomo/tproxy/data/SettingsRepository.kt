@@ -76,7 +76,12 @@ class SettingsRepository(
             scope.launch { dataStore.edit { it[KEY_SECRET] = sec } }
         }
         _secret.value = sec
-        _settings.value = decodeSettings(prefs[KEY_SETTINGS].orEmpty(), sec)
+        val rawSettings = prefs[KEY_SETTINGS].orEmpty()
+        val decoded = decodeSettings(rawSettings, sec)
+        _settings.value = decoded
+        if (rawSettings.isNotBlank() && needsSettingsMigration(rawSettings)) {
+            scope.launch { dataStore.edit { it[KEY_SETTINGS] = encodeSettings(_settings.value) } }
+        }
         _profiles.value = decodeProfiles(prefs[KEY_PROFILES].orEmpty())
         _activeId.value = prefs[KEY_ACTIVE].orEmpty()
         _paused.value = prefs[KEY_PAUSED] ?: false
@@ -229,8 +234,20 @@ class SettingsRepository(
             }
         }
 
+        internal const val CURRENT_SETTINGS_SCHEMA = 2
+
+        internal fun needsSettingsMigration(raw: String): Boolean {
+            val j = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: return false
+            return j.optInt("settingsSchema", 1) < CURRENT_SETTINGS_SCHEMA
+        }
+
         internal fun decodeSettings(raw: String, secret: String): ProxySettings {
             val j = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: JSONObject()
+            val schema = j.optInt("settingsSchema", 1)
+            val rawLogLevel = j.optString("logLevel", "warning")
+            // One-time upgrade migration: v1.8.1 and earlier defaulted to "info" (excessive flash I/O
+            // with ADBlock rules). Upgrade legacy "info" to "warning"; explicit user choice on schema>=2 stays.
+            val logLevel = if (schema < 2 && rawLogLevel == "info") "warning" else rawLogLevel
             val mixedPort = sanitizeMixedPort(j.optInt("mixedPort", 7890))
             val controllerPort = sanitizeControllerPort(j.optInt("controllerPort", 9090), mixedPort)
             return ProxySettings(
@@ -244,7 +261,7 @@ class SettingsRepository(
                 tetherMode = j.optString("tetherMode", "proxy").takeIf { it in setOf("proxy", "bypass", "off") } ?: "proxy",
                 tunStack = j.optString("tunStack", "mixed"),
                 mtu = j.optInt("mtu", 9000),
-                logLevel = j.optString("logLevel", "info"),
+                logLevel = logLevel,
                 perAppEnabled = j.optBoolean("perAppEnabled", false),
                 perAppWhitelist = j.optBoolean("perAppWhitelist", false),
                 perAppPackages = j.optJSONArray("perAppPackages")?.let { a ->
@@ -332,6 +349,7 @@ class SettingsRepository(
             j.put("allowLan", v.allowLan)
             val safeMixed = sanitizeMixedPort(v.mixedPort)
             j.put("mixedPort", safeMixed)
+            j.put("settingsSchema", CURRENT_SETTINGS_SCHEMA)
             j.put("controllerPort", sanitizeControllerPort(v.controllerPort, safeMixed))
             return j.toString()
         }

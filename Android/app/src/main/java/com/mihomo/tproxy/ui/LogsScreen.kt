@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,6 +76,11 @@ fun LogsScreen(vm: LogsViewModel, onBack: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var level by remember { mutableStateOf(LogLevel.ALL) }
     val cs = MaterialTheme.colorScheme
+
+    DisposableEffect(vm) {
+        vm.setViewingLogs(true)
+        onDispose { vm.setViewingLogs(false) }
+    }
 
     LaunchedEffect(core.coreRunning) {
         if (!core.coreRunning || allLogs.isEmpty()) {

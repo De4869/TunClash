@@ -218,12 +218,6 @@ class ProfileRepository(
         }
     }
 
-    /** Backwards-compatible aggregate used by existing callers. */
-    fun updateAll(): Pair<Int, Boolean> {
-        val summary = updateAllDetailed()
-        return summary.successCount to summary.mergeUpdated
-    }
-
     /** Fetches at most three subscriptions at once and commits only successes. */
     fun updateAllDetailed(): ProfileUpdateSummary {
         val insecure = settingsRepo.settings.value.skipTlsVerify

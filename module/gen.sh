@@ -5,6 +5,8 @@ for _d in /data/adb/ksu/bin /data/adb/ap/bin /data/adb/magisk; do
   [ -d "$_d" ] && PATH="$_d:$PATH"
 done
 export PATH
+# Generated YAML contains the controller bearer secret; keep every intermediate root-only.
+umask 077
 DIR=/data/adb/mihomo_tproxy
 DATA=$DIR/data
 LIST=$DIR/subs.list
@@ -18,6 +20,7 @@ mkdir -p $DATA
 # would silently drop them, so keep a copy and let the WebUI show a notice.
 if [ -f "$CFG" ] && grep -q '^# managed-by: tunclash-app' "$CFG" 2>/dev/null; then
   cp -f "$CFG" "$CFG.app.bak" 2>/dev/null
+  chmod 600 "$CFG.app.bak" 2>/dev/null
   mkdir -p $DIR/run 2>/dev/null
   touch $DIR/run/app-managed 2>/dev/null
 else
@@ -133,7 +136,7 @@ USECSV=$(echo $USED | tr ' ' ',')
   echo "allow-lan: false"
   echo "bind-address: 127.0.0.1"
   echo "mode: rule"
-  echo "log-level: info"
+  echo "log-level: warning"
   echo "ipv6: true"
   echo "routing-mark: 16777216"
   echo "unified-delay: true"
@@ -362,5 +365,7 @@ if [ -x "$DIR/bin/mihomo" ]; then
 fi
 
 mv -f "$TMP" "$CFG"
-chmod 644 "$CFG"
+chmod 600 "$CFG"
+# The App-owned config has now been replaced successfully; clear the stale WebUI warning.
+rm -f "$DIR/run/app-managed" 2>/dev/null
 echo "config written: $CFG (providers:$USED merged:$MERGED nodes)"

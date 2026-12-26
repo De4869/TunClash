@@ -338,7 +338,7 @@ rules:
     }
 
     @Test
-    fun anytlsShareLinkProducesValidConfigAndAlwaysFindProcess() {
+    fun anytlsShareLinkProducesValidConfigWithLowPowerDefaults() {
         val raw = listOf(
             "anytls://my%40pass@hk.example.com:8443/?sni=cdn.example.com&fp=chrome&insecure=1&alpn=h2,http/1.1&idle-session-timeout=30#%F0%9F%87%AD%F0%9F%87%B0%20AnyTLS%2001",
             "anytls://p2@[2001:db8::1]:443?sni=v6.example.com#IPv6Node"
@@ -347,6 +347,7 @@ rules:
         assertEquals(2, ConfigComposer.nodeCount(raw))
         val out = ConfigComposer.compose(raw, settings)
         assertTrue(out.contains("find-process-mode: always"))
+        assertTrue(out.contains("log-level: warning"))
         assertTrue(out.contains("type: anytls"))
         assertTrue(out.contains("password: \"my@pass\""))
         assertTrue(out.contains("sni: \"cdn.example.com\""))

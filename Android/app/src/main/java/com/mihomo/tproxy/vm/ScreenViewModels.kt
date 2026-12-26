@@ -273,9 +273,6 @@ class SettingsViewModel(
         AutomationGate.setEnabled(coreRepo.appContext, enabled)
     }
     fun setHandoffAlertEnabled(enabled: Boolean) = coreRepo.setHandoffAlertEnabled(enabled)
-    fun setHandoffAlertMode(notify: Boolean, overlay: Boolean) = coreRepo.setHandoffAlertMode(notify, overlay)
-    fun setNotifyNetworkSwitch(enabled: Boolean) = coreRepo.setNotifyNetworkSwitch(enabled)
-    fun setOverlayNetworkSwitch(enabled: Boolean) = coreRepo.setOverlayNetworkSwitch(enabled)
     fun setSubUpdateHours(hours: Int) = coreRepo.setSubUpdateHours(hours)
     fun setAutoFailover(enabled: Boolean) = coreRepo.setAutoFailover(enabled)
     fun boostBackgroundKeepAlive(includeDeviceIdle: Boolean = false, onDone: (Boolean) -> Unit = {}) {
@@ -335,6 +332,7 @@ class SettingsViewModel(
 class LogsViewModel(private val coreRepo: CoreRepository) : ViewModel() {
     val logsState: StateFlow<List<String>> = coreRepo.logsState
     val coreState: StateFlow<CoreUiState> = coreRepo.coreState
+    fun setViewingLogs(viewing: Boolean) = coreRepo.setViewingLogs(viewing)
     fun loadPersistedLogs() = coreRepo.loadPersistedLogs()
     fun clearLogs() = coreRepo.clearLogs()
 }

@@ -1,19 +1,29 @@
 package com.mihomo.tproxy
 
-import androidx.test.core.app.ApplicationProvider
-import com.mihomo.tproxy.data.Store
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.mihomo.tproxy.data.SettingsRepository
 import com.mihomo.tproxy.model.resolvePauseState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class PauseStateTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     @Test
     fun globalDirectIsNotMisclassifiedAsPaused() {
@@ -63,35 +73,42 @@ class PauseStateTest {
     }
 
     @Test
-    fun storePersistsPausedIndependentlyOfSettingsMode() {
-        val store = Store(ApplicationProvider.getApplicationContext())
-        store.settings = store.settings.copy(mode = "direct")
-        assertFalse(store.paused)
+    fun storePersistsPausedIndependentlyOfSettingsMode() = runBlocking {
+        val dsFile = File(tmp.newFolder(), "pause.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(produceFile = { dsFile })
+        val repo = SettingsRepository(ds, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+        repo.updateSettings(repo.settings.value.copy(mode = "direct"))
+        assertFalse(repo.paused.value)
 
-        store.paused = true
-        assertTrue(store.paused)
-        assertEquals("direct", store.settings.mode)
+        repo.setPaused(true)
+        assertTrue(repo.paused.value)
+        assertEquals("direct", repo.settings.value.mode)
 
-        store.paused = false
-        assertFalse(store.paused)
-        assertEquals("direct", store.settings.mode)
+        repo.setPaused(false)
+        assertFalse(repo.paused.value)
+        assertEquals("direct", repo.settings.value.mode)
+        repo.flushWrites()
     }
 
     @Test
-    fun storePersistsTrafficTotalsAndCachesSettings() {
-        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val store = Store(ctx)
-        store.saveTrafficTotals(123456L, 789012L)
-        assertEquals(123456L, store.upTotal)
-        assertEquals(789012L, store.downTotal)
+    fun storePersistsTrafficTotalsAndCachesSettings() = runBlocking {
+        val dsFile = File(tmp.newFolder(), "traffic.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(produceFile = { dsFile })
+        val writeJob = SupervisorJob()
+        val repo = SettingsRepository(ds, CoroutineScope(writeJob + Dispatchers.IO))
+        repo.saveTrafficTotals(123456L, 789012L)
+        assertEquals(123456L to 789012L, repo.trafficTotals.value)
+        writeJob.children.toList().forEach { it.join() }
+        repo.flushWrites()
 
-        // Fresh Store instance reads persisted totals
-        val reloaded = Store(ctx)
-        assertEquals(123456L, reloaded.upTotal)
-        assertEquals(789012L, reloaded.downTotal)
+        // Fresh SettingsRepository instance reads persisted totals
+        val reloadJob = SupervisorJob()
+        val reloaded = SettingsRepository(ds, CoroutineScope(reloadJob + Dispatchers.IO))
+        assertEquals(123456L to 789012L, reloaded.trafficTotals.value)
 
         reloaded.resetTrafficTotals()
-        assertEquals(0L, reloaded.upTotal)
-        assertEquals(0L, reloaded.downTotal)
+        assertEquals(0L to 0L, reloaded.trafficTotals.value)
+        reloadJob.children.toList().forEach { it.join() }
+        reloaded.flushWrites()
     }
 }

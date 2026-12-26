@@ -310,14 +310,10 @@ class CoreManager(private val ctx: Context) {
     }
 
     /**
-     * Replaces the core from a downloaded .gz asset. The candidate is executed
-     * from a staging path before the atomic rename, so validation and I/O
-     * failures leave the installed core untouched.
+     * Replaces the core from a downloaded .gz file without loading the full archive into heap.
+     * The candidate is executed from a staging path before the atomic rename, so validation
+     * and I/O failures leave the installed core untouched.
      */
-    fun installBinaryGz(gz: ByteArray, version: String): Boolean =
-        installBinaryGzStream(gz.inputStream(), version)
-
-    /** Streaming variant of [installBinaryGz] that avoids loading the full .gz into heap. */
     fun installBinaryGzFile(gzFile: File, version: String): Boolean = runCatching {
         gzFile.inputStream().use { installBinaryGzStream(it, version) }
     }.getOrDefault(false)
@@ -436,26 +432,33 @@ class CoreManager(private val ctx: Context) {
 
     /** Runs "mihomo -t" so a broken subscription can never take the running core down. */
     fun validateConfig(yaml: String): Pair<Boolean, String> {
-        if (!pushBytes(DIR + "/data/.validate.yaml", yaml.toByteArray(), 0b110100100)) {
+        val validatePath = "$DIR/data/.validate.yaml"
+        if (!pushBytes(validatePath, yaml.toByteArray(), 0b110000000)) {
             return false to "无法写入校验文件"
         }
-        val r = RootShell.exec(BIN + " -t -d " + DIR + "/data -f " + DIR + "/data/.validate.yaml 2>&1", 45)
-        val out = r.out.trim()
-        val ok = out.contains("test is successful")
-        if (ok) {
-            RootShell.exec("rm -f $VALIDATE_LOG", 6)
-        } else {
-            val summary = sanitizeValidationOutput(readableValidationError(out)).ifBlank { "validation failed" }
-            val body = sanitizeValidationOutput(out)
-            val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-            val record = "[$stamp] $summary\n$body\n"
-            pushBytes(VALIDATE_LOG, record.toByteArray(), 0b110100100)
+        return try {
+            val r = RootShell.exec(BIN + " -t -d " + DIR + "/data -f " + validatePath + " 2>&1", 45)
+            val out = r.out.trim()
+            val ok = out.contains("test is successful")
+            if (ok) {
+                RootShell.exec("rm -f '$VALIDATE_LOG'", 6)
+            } else {
+                val summary = sanitizeValidationOutput(readableValidationError(out)).ifBlank { "validation failed" }
+                val body = sanitizeValidationOutput(out)
+                val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                val record = "[$stamp] $summary\n$body\n"
+                pushBytes(VALIDATE_LOG, record.toByteArray(), 0b110000000)
+            }
+            ok to out
+        } finally {
+            // The validation copy contains the controller secret; never leave it on disk.
+            RootShell.exec("rm -f '$validatePath'", 6)
         }
-        return ok to out
     }
 
     fun writeConfig(yaml: String): Boolean {
-        if (!pushBytes(CONFIG, yaml.toByteArray(), 0b110100100)) return false
+        // config.yaml embeds the controller bearer secret and is consumed only by root-side code.
+        if (!pushBytes(CONFIG, yaml.toByteArray(), 0b110000000)) return false
         return true
     }
 
@@ -662,7 +665,7 @@ class CoreManager(private val ctx: Context) {
         val safe = iface.takeIf { NetworkRecovery.isPhysicalUplink(it) } ?: return CONFIG
         val target = "$DIR/data/.reload.yaml"
         val cmd = "mkdir -p $DIR/data && { printf 'interface-name: \"%s\"\\n' '$safe'; " +
-            "grep -v '^interface-name:' '$CONFIG'; } > '$target' && chmod 644 '$target' && echo ok"
+            "grep -v '^interface-name:' '$CONFIG'; } > '$target' && chmod 600 '$target' && echo ok"
         return if (RootShell.exec(cmd, 8).out.contains("ok")) target else CONFIG
     }
 

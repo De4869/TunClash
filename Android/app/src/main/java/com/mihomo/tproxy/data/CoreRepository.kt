@@ -258,6 +258,15 @@ class CoreRepository(
     @Volatile
     private var isForeground = false
 
+    @Volatile
+    private var isViewingLogs = false
+
+    @Volatile
+    private var boostedLogLevel = false
+
+    /** Serializes live log-level changes so an old restore cannot win over a reopened log page. */
+    private val logLevelMutex = Mutex()
+
     /** True while we stop the core on purpose, so a planned stop is not reported as a crash. */
     @Volatile
     private var expectingStop = false
@@ -365,11 +374,26 @@ class CoreRepository(
         }
     }
 
+    /** Enables live routing log streaming only while [LogsScreen] is visible to avoid idle polling and disk spam. */
+    fun setViewingLogs(viewing: Boolean) {
+        if (isViewingLogs == viewing) return
+        isViewingLogs = viewing
+        if (viewing) {
+            scope.launch {
+                loadPersistedLogsNow()
+                if (isForeground && _coreState.value.coreRunning) {
+                    startLogStreams()
+                }
+            }
+        } else {
+            stopLogStreams(restoreLevel = true)
+        }
+    }
+
     private fun stopBackgroundLoops() {
         pollJob?.cancel(); pollJob = null
         trafficJob?.cancel(); trafficJob = null
-        logJob?.cancel(); logJob = null
-        logFlushJob?.cancel(); logFlushJob = null
+        stopLogStreams(restoreLevel = true)
     }
 
     private fun persistTrafficNow() {
@@ -403,6 +427,7 @@ class CoreRepository(
         SubAutoUpdateScheduler.sync(app, bootSettings.subUpdateHours)
         refreshGeoSummary()
         refreshStatus()
+        if (_coreState.value.coreRunning) realignLogLevel()
         if (!_coreState.value.coreRunning) refreshOfflineProxies()
         if (isForeground) {
             startStreams()
@@ -756,14 +781,6 @@ class CoreRepository(
         }
     }
 
-    fun setHandoffAlertMode(notify: Boolean, overlay: Boolean) {
-        setHandoffAlertEnabled(notify || overlay)
-    }
-
-    fun setNotifyNetworkSwitch(enabled: Boolean) = setHandoffAlertEnabled(enabled)
-
-    fun setOverlayNetworkSwitch(enabled: Boolean) = setHandoffAlertEnabled(enabled)
-
     fun boostBackgroundKeepAlive(includeDeviceIdle: Boolean = false, onDone: (Boolean) -> Unit = {}) {
         scope.launch {
             val ok = BackgroundKeepAlive.applyRootBackgroundAllow(app, includeDeviceIdle = includeDeviceIdle)
@@ -918,13 +935,6 @@ class CoreRepository(
         val uplink = NetworkRecovery.currentUplinkInterface(app)
         if (!NetworkRecovery.isPhysicalUplink(uplink)) return false
         return api.setInterfaceName(uplink)
-    }
-
-    fun refreshAll() {
-        scope.launch {
-            refreshStatus()
-            refreshProxies()
-        }
     }
 
     private fun resolveUids(packages: Set<String>): Set<Int> =
@@ -1557,28 +1567,36 @@ class CoreRepository(
         notifyWidget()
     }
 
+    /** Composes the active profile (or first usable fallback when none is active) for offline preview/probe. */
+    private fun composeActiveOrFallbackYaml(emptyMessage: String? = null): String? {
+        val profiles = settingsRepo.profiles.value
+        if (profiles.isEmpty()) {
+            if (emptyMessage != null) error(emptyMessage)
+            return null
+        }
+        val active = settingsRepo.profile(settingsRepo.activeId.value)
+        if (active != null) {
+            return profileRepo.composeActive { emptySet() }
+        }
+        val first = profiles.firstOrNull { !it.isMerge && it.content.isNotBlank() } ?: profiles.first()
+        return if (first.isMerge) {
+            ConfigComposer.merge(
+                profiles.filter { !it.isMerge && it.content.isNotBlank() }.map { it.content },
+                settingsRepo.settings.value
+            )
+        } else {
+            ConfigComposer.compose(first.content, settingsRepo.settings.value)
+        }
+    }
+
     /** Populates UI groups & nodes by parsing the active subscription locally while core is stopped. */
     fun refreshOfflineProxies() {
         if (_coreState.value.coreRunning) return
-        val profiles = settingsRepo.profiles.value
-        if (profiles.isEmpty()) {
+        val yaml = composeActiveOrFallbackYaml()
+        if (yaml == null) {
             _proxiesState.value = ProxiesUiState()
             notifyWidget()
             return
-        }
-        val active = settingsRepo.profile(settingsRepo.activeId.value)
-        val yaml = if (active != null) {
-            profileRepo.composeActive { emptySet() }
-        } else {
-            val first = profiles.firstOrNull { !it.isMerge && it.content.isNotBlank() } ?: profiles.first()
-            if (first.isMerge) {
-                ConfigComposer.merge(
-                    profiles.filter { !it.isMerge && it.content.isNotBlank() }.map { it.content },
-                    settingsRepo.settings.value
-                )
-            } else {
-                ConfigComposer.compose(first.content, settingsRepo.settings.value)
-            }
         }
         val (groups, parsedNodes) = ConfigComposer.offlineSnapshot(yaml, settingsRepo.offlineSelections.value)
         val prevDelays = _proxiesState.value.nodes.associate { it.name to (it.delay to it.alive) }
@@ -1904,23 +1922,7 @@ class CoreRepository(
     }
 
     private suspend fun <T> withOfflineProbe(block: suspend (MihomoApi) -> T): T {
-        val profiles = settingsRepo.profiles.value
-        val active = settingsRepo.profile(settingsRepo.activeId.value)
-        val yaml = if (active != null) {
-            profileRepo.composeActive { emptySet() }
-        } else {
-            val first = profiles.firstOrNull { !it.isMerge && it.content.isNotBlank() }
-                ?: profiles.firstOrNull()
-                ?: error("请先导入订阅")
-            if (first.isMerge) {
-                ConfigComposer.merge(
-                    profiles.filter { !it.isMerge && it.content.isNotBlank() }.map { it.content },
-                    settingsRepo.settings.value
-                )
-            } else {
-                ConfigComposer.compose(first.content, settingsRepo.settings.value)
-            }
-        }
+        val yaml = composeActiveOrFallbackYaml(emptyMessage = "请先导入订阅") ?: error("请先导入订阅")
         val probeCtrl = core.findFreeLoopbackPort(19090, range = 19090..19190)
             ?: error("无法分配离线测速控制端口")
         val probeMixed = core.findFreeLoopbackPort(17890, exclude = setOf(probeCtrl), range = 17890..17990)
@@ -2681,9 +2683,14 @@ class CoreRepository(
                 }
             }
         }
+        if (isViewingLogs) startLogStreams()
+    }
+
+    private fun startLogStreams() {
+        if (!isForeground || !isViewingLogs || !_coreState.value.coreRunning) return
         if (logFlushJob?.isActive != true) {
             logFlushJob = scope.launch {
-                while (isActive && isForeground) {
+                while (isActive && isForeground && isViewingLogs) {
                     delay(150)
                     if (logDirty) {
                         val snapshot = synchronized(logBufferLock) {
@@ -2697,11 +2704,14 @@ class CoreRepository(
         }
         if (logJob?.isActive != true) {
             logJob = scope.launch {
+                reconcileLogLevel()
                 val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-                while (isActive && isForeground) {
+                while (isActive && isForeground && isViewingLogs) {
                     if (api.version() != null) {
-                        api.stream("/logs?level=" + settingsRepo.settings.value.logLevel) { line ->
-                            if (!isForeground) return@stream false
+                        val configuredNow = settingsRepo.settings.value.logLevel
+                        val streamLevel = if (configuredNow == "warning") "info" else configuredNow
+                        api.stream("/logs?level=$streamLevel") { line ->
+                            if (!isForeground || !isViewingLogs) return@stream false
                             runCatching {
                                 val o = JSONObject(line)
                                 val payload = o.optString("payload")
@@ -2715,13 +2725,43 @@ class CoreRepository(
                                     }
                                 }
                             }
-                            isForeground
+                            isForeground && isViewingLogs
                         }
                     }
                     delay(1500)
                 }
             }
         }
+    }
+
+    private fun stopLogStreams(restoreLevel: Boolean) {
+        logJob?.cancel(); logJob = null
+        logFlushJob?.cancel(); logFlushJob = null
+        if (restoreLevel) scope.launch { reconcileLogLevel() }
+    }
+
+    /** Applies the latest desired live level in order, including rapid close/reopen transitions. */
+    private suspend fun reconcileLogLevel(forceRestore: Boolean = false) = logLevelMutex.withLock {
+        if (settingsRepo.settings.value.logLevel != "warning") {
+            // A config reload now owns the live level; the temporary boost no longer does.
+            boostedLogLevel = false
+            return@withLock
+        }
+        val shouldBoost = isForeground && isViewingLogs && _coreState.value.coreRunning
+        if (shouldBoost) {
+            if (!boostedLogLevel && api.setLogLevel("info")) boostedLogLevel = true
+        } else if (boostedLogLevel || forceRestore) {
+            if (api.setLogLevel("warning")) boostedLogLevel = false
+        }
+    }
+
+    /**
+     * A previous process may have been killed while the log page was open, which would leave the
+     * core at the boosted "info" level until its next restart. Realign the live level at startup.
+     */
+    private fun realignLogLevel() {
+        if (isViewingLogs) return
+        scope.launch { reconcileLogLevel(forceRestore = true) }
     }
 
     private fun loadPersistedLogsNow() {

@@ -1,7 +1,7 @@
 id=TunClash
 name=TunClash
-version=v1.8.1
-versionCode=34
+version=v1.8.2
+versionCode=35
 author=TunClash
 description=Root 级 mihomo 透明代理（TUN 全局接管，不占用 VPN 入口）。刷入可选一键安装配套 App，自带独立 WebUI 亦可脱离 App 使用。
 updateJson=https://raw.githubusercontent.com/De4869/TunClash/main/update.json

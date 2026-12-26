@@ -63,28 +63,6 @@ object ConfigComposer {
         }
     }
 
-    /** The emoji a node name already starts with (handles regional-indicator flag pairs). */
-    fun leadingEmoji(name: String): String {
-        if (name.isEmpty()) return ""
-        val cp = name.codePointAt(0)
-        if (cp in 0x1F1E6..0x1F1FF && name.codePointCount(0, name.length) >= 2) {
-            val cp2 = name.codePointAt(Character.charCount(cp))
-            if (cp2 in 0x1F1E6..0x1F1FF) {
-                return name.substring(0, Character.charCount(cp) + Character.charCount(cp2))
-            }
-        }
-        return String(Character.toChars(cp))
-    }
-
-    fun flagOf(name: String): String {
-        if (name.isBlank()) return ""
-        val c = name[0]
-        // already decorated with an emoji / group marker
-        if (Character.isSurrogate(c)) return ""
-        if (name.startsWith("♻") || name.startsWith("⚖") || name.startsWith("🔯") || name.startsWith("🚀")) return ""
-        return regionOf(name)?.flag ?: "🌐"
-    }
-
     // ---------------------------------------------------------------- header
 
     /** Android dnsmasq / tethering DNS daemon UID (`AID_DNS_TETHER`). */
@@ -172,8 +150,8 @@ object ConfigComposer {
         b.append("tcp-concurrent: true\n")
         b.append("keep-alive-idle: 15\n")
         b.append("keep-alive-interval: 15\n")
-        // Always resolve socket owner UID/process so active connections show real Android apps
-        // even when per-app routing uses TUN uid lists instead of PROCESS-NAME rules.
+        // Always resolve socket owner UID/process so already-open connections keep real Android
+        // app attribution and package filter chips when opening the Active Connections screen.
         b.append("find-process-mode: always\n")
         b.append("external-controller: 127.0.0.1:").append(ctrlPort).append("\n")
         b.append("secret: ").append(Yaml.quote(s.secret)).append("\n")
@@ -706,9 +684,6 @@ object ConfigComposer {
             .filterNot { node -> keys.any { node.name.contains(it, ignoreCase = true) } }
         return buildConfig(dedupe(all), s)
     }
-
-    /** Extract just the display names, used for "整合前" previews. */
-    fun nodeNames(raw: String): List<String> = nodesOf(ShareLinks.expand(raw)).map { it.name }
 
     private fun normalizeGroupType(raw: String): String = when (raw.trim().lowercase()) {
         "select", "selector" -> "Selector"

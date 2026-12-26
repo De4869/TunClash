@@ -76,14 +76,14 @@ tunclash/
 
 | 文件 | 用途 |
 |---|---|
-| `TunClash-v1.8.1.apk` | 独立 Android 控制面板 App（内置一键安装内核与脚本） |
-| `TunClash-Module-Full-v1.8.1.zip` | 完整模块包（内置配套 App 交互安装与独立 WebUI，KernelSU 商店默认包） |
-| `TunClash-Module-Lite-v1.8.1.zip` | 精简纯模块包（不含 App，仅内核与独立 WebUI，体积更小） |
+| `TunClash-v1.8.2.apk` | 独立 Android 控制面板 App（内置一键安装内核与脚本） |
+| `TunClash-Module-Full-v1.8.2.zip` | 完整模块包（内置配套 App 交互安装与独立 WebUI，KernelSU 商店默认包） |
+| `TunClash-Module-Lite-v1.8.2.zip` | 精简纯模块包（不含 App，仅内核与独立 WebUI，体积更小） |
 
 ### 3.2 只装 App（推荐）
 
 ```bash
-adb install -r TunClash-v1.8.1.apk
+adb install -r TunClash-v1.8.2.apk
 ```
 
 1. 打开 App，在 KernelSU / Magisk 弹窗中授予 Root 权限（勾选记住）。
@@ -94,8 +94,8 @@ adb install -r TunClash-v1.8.1.apk
 ### 3.3 安装模块（可选）
 
 ```bash
-adb push TunClash-Module-Full-v1.8.1.zip /data/local/tmp/
-adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.8.1.zip"
+adb push TunClash-Module-Full-v1.8.2.zip /data/local/tmp/
+adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.8.2.zip"
 ```
 
 模块刷入时会释放内核 / geo / `ctl.sh` 脚本、按 `/data/adb/mihomo_tproxy/auto_start` 开机拉起内核并提供 KernelSU WebUI；刷入 `Full` 完整包时会自动询问是否一并安装配套 TunClash App（**音量+ 立即安装 / 8 秒无操作默认按推荐安装**，**音量- 跳过仅保留模块与 WebUI**），如只需独立模块也可直接刷入 `Lite` 精简包。两者与 App 共用同一套运行时目录，状态双向同步。

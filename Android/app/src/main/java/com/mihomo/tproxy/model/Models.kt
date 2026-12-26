@@ -37,7 +37,7 @@ data class ProxySettings(
     val tetherMode: String = "proxy",       // proxy | bypass | off
     val tunStack: String = "mixed",         // mixed | gvisor | system
     val mtu: Int = 9000,
-    val logLevel: String = "info",
+    val logLevel: String = "warning",
     val perAppEnabled: Boolean = false,
     val perAppWhitelist: Boolean = false,
     val perAppPackages: Set<String> = emptySet(),
