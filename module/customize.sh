@@ -1,9 +1,9 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 MOD_VER=$(sed -n 's/^version=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VER" ] && MOD_VER="v1.8.2"
+[ -z "$MOD_VER" ] && MOD_VER="v1.8.3"
 MOD_VC=$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VC" ] && MOD_VC="35"
+[ -z "$MOD_VC" ] && MOD_VC="36"
 
 ui_print "****************************************"
 ui_print "  TunClash $MOD_VER"

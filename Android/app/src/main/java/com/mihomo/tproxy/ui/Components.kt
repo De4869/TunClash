@@ -156,7 +156,7 @@ private enum class HeroVisualState { OFF, CONNECTED, PAUSED, BUSY }
  *
  * Smoothly morphs geometry using `androidx.graphics.shapes`:
  * - Idle: soft squircle
- * - Connected: 10-sided expressive cookie seal with subtle breath
+ * - Connected: 10-sided expressive cookie seal (static; avoids idle 120Hz redraws)
  * - Paused: calm 8-sided soft badge in tertiary container
  * - Busy: rotating 6-lobe soft burst
  */
@@ -248,13 +248,15 @@ fun ExpressivePowerButton(
 
     var rotation = 0f
     var breath = 1f
-    if (visual == HeroVisualState.CONNECTED || visual == HeroVisualState.BUSY) {
+    // Keep continuous motion only while the button is actually busy (connecting / switching).
+    // The connected state stays static so an idle foreground screen costs zero redraws.
+    if (visual == HeroVisualState.BUSY) {
         val infinite = rememberInfiniteTransition(label = "heroAlive")
         rotation = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 360f,
             animationSpec = infiniteRepeatable(
-                animation = tween(if (visual == HeroVisualState.BUSY) 5500 else 36000, easing = LinearEasing),
+                animation = tween(5500, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
             label = "heroRot"

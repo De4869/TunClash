@@ -937,15 +937,30 @@ update_subs_standalone() {
   return 1
 }
 
+url_encode_utf8() {
+  printf '%s' "$1" | od -An -v -tx1 | awk '{ for (i = 1; i <= NF; i++) printf "%%%s", toupper($i) }'
+}
+
 standalone_failover() {
   is_running || return 0
   live_cfg="$(raw_http GET /configs "")"
   case "$live_cfg" in *'"mode":"direct"'*) return 0 ;; esac
-  # Default module selector group: 🚀 节点选择
-  grp_enc="%F0%9F%9A%80%20%E8%8A%82%E7%82%B9%E9%80%89%E6%8B%A9"
-  auto_enc="%E2%99%BB%EF%B8%8F%20%E8%87%AA%E5%8A%A8%E9%80%89%E6%8B%A9"
-  # Re-probe auto group first, then test main group and pick the fastest healthy non-info node.
-  raw_http GET "/group/$auto_enc/delay?timeout=3000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" "" >/dev/null
+  pj="$(raw_http GET /proxies "")"
+  [ -n "$pj" ] || return 0
+  lines="$(printf '%s' "$pj" | tr '}' '\n')"
+  grp=""
+  if printf '%s\n' "$lines" | grep -Fq '"name":"🚀 节点选择"'; then
+    grp="🚀 节点选择"
+  else
+    grp="$(printf '%s\n' "$lines" | grep -F '"type":"Selector"' | grep -Fv '"name":"GLOBAL"' | head -n 1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')"
+  fi
+  [ -n "$grp" ] || return 0
+  grp_enc="$(url_encode_utf8 "$grp")"
+  auto_name="$(printf '%s\n' "$lines" | grep -E '"type":"(URLTest|Fallback|LoadBalance)"' | head -n 1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')"
+  auto_enc=""
+  [ -n "$auto_name" ] && auto_enc="$(url_encode_utf8 "$auto_name")"
+  # Re-probe any auto group first, then test the detected main group and pick the fastest healthy non-info node.
+  [ -n "$auto_enc" ] && raw_http GET "/group/$auto_enc/delay?timeout=3000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" "" >/dev/null
   delays="$(raw_http GET "/group/$grp_enc/delay?timeout=3500&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" "")"
   best_line="$(printf '%s' "$delays" |
     tr '{},' '\n' |
@@ -956,8 +971,12 @@ standalone_failover() {
     best_ms="${best_line%%	*}"
     best_node="${best_line#*	}"
     esc_node="$(printf '%s' "$best_node" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-    raw_http PUT "/proxies/$grp_enc" "{\"name\":\"$esc_node\"}" >/dev/null
-    echo "level=info msg=\"[netwatch] standalone failover switched to $best_node (${best_ms}ms)\"" >> "$LOGF"
+    resp="$(raw_http PUT "/proxies/$grp_enc" "{\"name\":\"$esc_node\"}")"
+    if printf '%s' "$resp" | grep -q '"message"'; then
+      echo "level=warning msg=\"[netwatch] standalone failover switch to $best_node failed (group=$grp)\"" >> "$LOGF"
+    else
+      echo "level=info msg=\"[netwatch] standalone failover switched to $best_node (${best_ms}ms) via $grp\"" >> "$LOGF"
+    fi
     return 0
   fi
   # All nodes timed out: verify direct connectivity before refreshing subscriptions (30m cooldown).
