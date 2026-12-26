@@ -216,6 +216,26 @@ function linkToClash(link){
     if(net==="ws")p.push("ws-opts: { path: "+ysq(j.path||"/")+", headers: { Host: "+ysq(j.host||j.add)+" } }");
     return "- { "+p.join(", ")+" }";
   }
+  if(scheme==="socks5"||scheme==="socks5h"||scheme==="socks"){
+    const atS=noFrag.lastIndexOf("@");
+    const hpStr=(atS>=0?noFrag.slice(atS+1):noFrag).split("/")[0].split("?")[0];
+    let sHost=hpStr,sPort=1080;
+    if(hpStr.charAt(0)==="["){const rb=hpStr.indexOf("]");if(rb<0)return null;sHost=hpStr.slice(1,rb);sPort=parseInt(hpStr.slice(rb+2),10)||1080;}
+    else if(hpStr.indexOf(":")>=0){const idx=hpStr.lastIndexOf(":");sHost=hpStr.slice(0,idx);sPort=parseInt(hpStr.slice(idx+1),10)||1080;}
+    if(!sHost||JUNK.test(name||""))return null;
+    const p=["name: "+ysq(name||(sHost+":"+sPort)),"type: socks5","server: "+ysq(sHost),"port: "+sPort,"udp: true"];
+    if(atS>=0){
+      const rawC=noFrag.slice(0,atS);
+      let u="",pw="";
+      if(rawC.indexOf(":")>=0){const c=rawC.split(":");u=decodeURIComponent(c[0]||"");pw=decodeURIComponent(c.slice(1).join(":"));}
+      else if(rawC){const d=b64d(rawC);if(d.indexOf(":")>=0){u=d.split(":")[0];pw=d.split(":").slice(1).join(":");}else u=decodeURIComponent(rawC);}
+      if(u)p.push("username: "+ysq(u));
+      if(pw)p.push("password: "+ysq(pw));
+    }
+    const qs=qsp(noFrag);
+    if(qs.tls==="1"||qs.tls==="true"){p.push("tls: true");if(qs.insecure==="1"||qs.allowInsecure==="1")p.push("skip-cert-verify: true");}
+    return "- { "+p.join(", ")+" }";
+  }
   const at=noFrag.lastIndexOf("@"); if(at<0)return null;
   const cred=noFrag.slice(0,at);
   const hp=noFrag.slice(at+1).split("/")[0].split(":");
@@ -310,11 +330,21 @@ async function renderLogs(v){clearInterval(logTimer);const log=await sh("tail -n
 async function copyLogs(){const x=document.getElementById("logbox");const t=x?x.textContent:"";if(!t){toast("暂无日志可复制");return;}try{if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(t);toast("已复制日志");return;}}catch(e){}const ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand("copy");ta.remove();toast("已复制日志");}
 async function clearLogs(){await sh(": > "+DIR+"/logs/core.log");toast("已清空");render();}
 async function flushNetwork(){if(!state.running){toast("内核未运行");return;}await api("/connections","DELETE");await api("/cache/dns/flush","POST");toast("已清理旧连接与 DNS 缓存");refresh().then(render);}
-async function toggle(){try{if(!state.running){toast("启动中…");await sh("rm -f "+DIR+"/run/paused && sh "+DIR+"/ctl.sh start");}else if(state.paused){const prev=(await sh("cat "+DIR+"/run/paused 2>/dev/null"))||"rule";await sh("rm -f "+DIR+"/run/paused");await api("/configs","PATCH",JSON.stringify({mode:prev}));toast("代理已恢复");}else{await writeFile(DIR+"/run/paused",state.mode||"rule");await api("/configs","PATCH",JSON.stringify({mode:"direct"}));toast("代理已暂停");}}catch(e){toast("操作失败");}setTimeout(()=>refresh().then(render),700);}
-async function setMode(m){try{await sh("rm -f "+DIR+"/run/paused");await api("/configs","PATCH",JSON.stringify({mode:m}));toast({rule:"规则模式",global:"全局代理",direct:"全局直连"}[m]||"已切换");}catch(e){}setTimeout(()=>refresh().then(render),450);}
+async function closeProxyConns(){
+  const c=await api("/connections");
+  const arr=c&&Array.isArray(c.connections)?c.connections:[];
+  for(const x of arr){
+    if(!x||!x.id)continue;
+    const ch=Array.isArray(x.chains)?x.chains:[];
+    if(ch.some(v=>String(v).toUpperCase()==="DIRECT"))continue;
+    api("/connections/"+encodeURIComponent(x.id),"DELETE");
+  }
+}
+async function toggle(){try{if(!state.running){toast("启动中…");const out=await sh("rm -f "+DIR+"/run/paused && sh "+DIR+"/ctl.sh start");const m=/port_conflict:([^\n]+)/.exec(out||"");if(m){toast("端口 "+m[1].trim()+" 已被占用，请先关闭其他代理");}}else if(state.paused){const prev=(await sh("cat "+DIR+"/run/paused 2>/dev/null"))||"rule";await sh("rm -f "+DIR+"/run/paused");await api("/configs","PATCH",JSON.stringify({mode:prev}));toast("代理已恢复");}else{await writeFile(DIR+"/run/paused",state.mode||"rule");await api("/configs","PATCH",JSON.stringify({mode:"direct"}));toast("代理已暂停");}}catch(e){toast("操作失败");}setTimeout(()=>refresh().then(render),700);}
+async function setMode(m){try{await sh("rm -f "+DIR+"/run/paused");if(m==="global"){const gg=state.groups.find(x=>x.name==="GLOBAL");const mg=state.groups.find(x=>x.type==="Selector"&&x.name!=="GLOBAL");if(gg&&(!gg.now||/^(DIRECT|REJECT)$/i.test(gg.now))&&mg&&(gg.all||[]).includes(mg.name)){await api("/proxies/GLOBAL","PUT",JSON.stringify({name:mg.name}));}}await api("/configs","PATCH",JSON.stringify({mode:m}));if(m==="global")await api("/connections","DELETE");else await closeProxyConns();toast({rule:"规则模式",global:"全局代理",direct:"全局直连"}[m]||"已切换");}catch(e){}setTimeout(()=>refresh().then(render),450);}
 async function restartCore(){toast("重启中…");await sh("rm -f "+DIR+"/run/paused && sh "+DIR+"/ctl.sh restart");setTimeout(()=>refresh().then(render),1500);}
 async function pickGroup(n){window.__g=decodeURIComponent(n);render();}
-async function selectNode(g,n){await api("/proxies/"+g,"PUT",JSON.stringify({name:decodeURIComponent(n)}));toast("已切换节点");setTimeout(()=>refresh().then(render),500);}
+async function selectNode(g,n){await api("/proxies/"+g,"PUT",JSON.stringify({name:decodeURIComponent(n)}));await closeProxyConns();toast("已切换节点");setTimeout(()=>refresh().then(render),450);}
 async function speedTest(){const g=state.groups.find(x=>x.name===window.__g)||state.groups[0];if(!g)return;toast("测速中…");const r=await api("/group/"+encodeURIComponent(g.name)+"/delay?url="+encodeURIComponent("https://www.gstatic.com/generate_204")+"&timeout=8000","GET",undefined,14);if(!r){toast("测速失败");return;}for(const k in r)if(state.nodes[k])state.nodes[k].history=[{delay:r[k]}];const alive=Object.keys(r).filter(k=>r[k]>0).sort((a,b)=>r[a]-r[b]);toast(alive.length?("完成："+alive.length+" 个可用 · 最快 "+r[alive[0]]+"ms"):"全部超时");setTimeout(()=>refresh().then(render),400);}
 async function updateCore(){toast("检查更新…");await sh("nohup sh "+DIR+"/update_core.sh >/dev/null 2>&1 &");for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,3000));const t=await sh("tail -n 2 "+DIR+"/logs/update.log 2>/dev/null");if(t){toast(t.trim().split("\n").pop());if(/updated to|already latest|failed/.test(t))break;}}refresh().then(render);}
 async function downloadSubSafe(u,idx,k){
@@ -358,6 +388,7 @@ async function loadDiagnostics(){
       "echo mod=$(sed -n 's/^version=//p' /data/adb/modules/TunClash/module.prop /data/adb/modules/mihomo_tproxy/module.prop 2>/dev/null | head -n1); "+
       "echo core=$(cat $D/.version 2>/dev/null); "+
       "echo running=$(sh $D/ctl.sh status 2>/dev/null); "+
+      "echo portchk=$(sh $D/ctl.sh check_ports 2>/dev/null); "+
       "echo uplink=$(ip rule show 2>/dev/null | grep -E '^(31000|22000):' | sed -n 's/.* lookup \\([^ ]*\\).*/\\1/p' | head -n1); "+
       "echo selfbypass=$(ip rule show 2>/dev/null | grep -q '^8920:' && echo active || echo off); "+
       "echo rules=$(ip rule show 2>/dev/null | grep -c 'lookup 2022'); "+
@@ -382,10 +413,12 @@ async function loadDiagnostics(){
     const tLabel={bypass:"绕过直连 (bypass)",off:"关闭 (off)"}[kv.tmode]||"共享代理 (proxy)";
     const tif=(kv.tif||"").replace(/,+$/,"");
     const abdRow=kv.abd!=="running"?"无":(kv.abdscope==="all"?"ADBlocker 运行中（全局过滤中 · 建议改为自选应用或排除微信/抖音/TunClash）":"ADBlocker 运行中（兼容共存）");
+    const portRow=kv.portchk&&kv.portchk.indexOf("port_conflict:")===0?("端口 "+kv.portchk.slice(14)+" 已被占用（请先关闭其他代理）"):"正常（7890 / 9090 可用）";
     state.diagRows=[
       ["模块版本",kv.mod||"—"],
       ["内核版本",state.version||kv.core||"—"],
       ["内核状态",state.running?"运行中（API 正常）":(kv.running||"未运行")],
+      ["端口冲突检测",state.running?"正常（运行中）":portRow],
       ["Android 当前网络",uplink],
       ["内核出站路由",outRow],
       ["TUN 协议栈",stackRow],

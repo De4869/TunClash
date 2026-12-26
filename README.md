@@ -30,7 +30,7 @@
 
 | 能力 | 说明 |
 |---|---|
-| **mihomo 内核** | arm64 内核随构建拉取最新 release（当前 v1.19.x），支持 VMess / VLESS / Trojan / SS / Hysteria2 / TUIC / AnyTLS / WireGuard 等主流协议，可在 App 或 WebUI 内一键在线升级并支持失败自动回滚 |
+| **mihomo 内核** | arm64 内核随构建拉取最新 release（当前 v1.19.x），支持 VMess / VLESS / Trojan / SS / Hysteria2 / TUIC / AnyTLS / SOCKS5 / WireGuard 等主流协议，可在 App 或 WebUI 内一键在线升级并支持失败自动回滚 |
 | **无 VPN 槽位** | 直接通过 `/dev/net/tun` + Linux 策略路由（table 2022）接管流量，不创建 `VpnService`，不显示系统 VPN 图标 |
 | **切网无感恢复** | 优先采用零延迟标记出站路由（`routing-mark` + `pref 8920` 跳过代理表直达系统默认路由，特殊 ROM 自动回退显式绑定网卡），搭配 `netwatch` 与 `NetworkCallback` 双向联动：Wi-Fi ⇄ 5G / 基站切换瞬间零延迟跟随新网卡并清理旧连接，有状态协议（Hysteria2 / TUIC / AnyTLS / WireGuard / SSH）定向软重载；同时放行系统备选网卡连通性探测，支持 Android 16+ 原生灵动岛 / 实时胶囊（澎湃超级岛、ColorOS 流体云等）与旧版跨应用悬浮胶囊 |
 | **订阅导入与定时更新** | 支持 Clash 订阅链接（http / https，自动识别 YAML / base64 分享链接）、多行粘贴节点链接、本地 YAML；支持自签名 / 内网 HTTPS 证书跳过校验；内置原生 `JobScheduler` 定时静默更新订阅（默认每 24 小时，内容未变不热重载不断流，重启续期），下载与生成配置前均经 `mihomo -t` 预校验，防止异常配置弄挂代理 |
@@ -45,7 +45,7 @@
 | **连接管理** | 实时连接支持全部 / 代理 / 直连切换以及按应用、UID、域名、IP、规则关键字搜索，支持单条或全部断开，展开后可一键「应用走代理」或「域名加规则」 |
 | **规则中心** | 可从「设置 → 代理 → 规则中心」或「活跃连接右上角」进入，查看最终生效规则、来源与匹配顺序，支持手动新增、置顶/置底与删除自定义规则，修改前先 `mihomo -t` 校验再热重载 |
 | **运行诊断** | 一键采集应用与内核版本、Android 当前网络与内核出站路由模式、TUN 协议栈、table 2022 策略规则数、冲突 TUN 设备、`ADBlocker` 共存范围、`ctl.sh` 校验值与回滚备份状态，支持一键复制不含订阅与凭据的排查报告 |
-| **分流与业务分组** | 内置 GEOSITE / GEOIP 智能分流、全局代理、全局直连；可视化分应用黑白名单（TUN 层 `include-uid` / `exclude-uid`）；内置 AI / 流媒体 / Telegram / 游戏 / Apple / Microsoft 业务分组 |
+| **分流与业务分组** | 内置 GEOSITE / GEOIP 智能分流、全局代理、全局直连；可视化分应用黑白名单（支持双开 / 分身 / 工作资料多用户独立 UID、白名单自动 `gVisor` 栈与真实 IP 隔离）；内置 AI / 流媒体 / Telegram / 游戏 / Apple / Microsoft 业务分组 |
 | **Google Play 兼容** | Play 下载 CDN（`xn--ngstr-lra8j.com` / `gvt1.com` / `gvt2.com` / `dl.google.com`）自动适配当前订阅主策略组；IPv6 关闭时 TUN 保持双栈，仅在 TUN 出口定向拒绝 IPv6，不影响电话与短信（VoLTE / IMS） |
 | **开机自启与后台保活** | 写入 `/data/adb/service.d/99-mihomo-tproxy.sh`，等待默认路由就绪后拉起内核（最多重试 3 次）；支持一键开启后台电池无限制与通知栏快捷磁贴启停 |
 | **模块化 + WebUI** | 附带 KernelSU / Magisk 模块（可选），与 App 共用 `/data/adb/mihomo_tproxy` 运行时；模块自带独立 WebUI（概览 / 节点 / 订阅 / 日志），与 App 双向同步运行与暂停状态 |
@@ -74,14 +74,14 @@ tunclash/
 
 | 文件 | 用途 |
 |---|---|
-| `TunClash-v1.6.9.apk` | 独立 Android 控制面板 App（内置一键安装内核与脚本） |
-| `TunClash-Module-Full-v1.6.9.zip` | 完整模块包（内置配套 App 交互安装与独立 WebUI，KernelSU 商店默认包） |
-| `TunClash-Module-Lite-v1.6.9.zip` | 精简纯模块包（不含 App，仅内核与独立 WebUI，体积更小） |
+| `TunClash-v1.7.0.apk` | 独立 Android 控制面板 App（内置一键安装内核与脚本） |
+| `TunClash-Module-Full-v1.7.0.zip` | 完整模块包（内置配套 App 交互安装与独立 WebUI，KernelSU 商店默认包） |
+| `TunClash-Module-Lite-v1.7.0.zip` | 精简纯模块包（不含 App，仅内核与独立 WebUI，体积更小） |
 
 ### 3.2 只装 App（推荐）
 
 ```bash
-adb install -r TunClash-v1.6.9.apk
+adb install -r TunClash-v1.7.0.apk
 ```
 
 1. 打开 App，在 KernelSU / Magisk 弹窗中授予 Root 权限（勾选记住）。
@@ -92,8 +92,8 @@ adb install -r TunClash-v1.6.9.apk
 ### 3.3 安装模块（可选）
 
 ```bash
-adb push TunClash-Module-Full-v1.6.9.zip /data/local/tmp/
-adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.6.9.zip"
+adb push TunClash-Module-Full-v1.7.0.zip /data/local/tmp/
+adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.7.0.zip"
 ```
 
 模块刷入时会释放内核 / geo / `ctl.sh` 脚本、按 `/data/adb/mihomo_tproxy/auto_start` 开机拉起内核并提供 KernelSU WebUI；刷入 `Full` 完整包时会自动询问是否一并安装配套 TunClash App（**音量+ 立即安装 / 8 秒无操作默认按推荐安装**，**音量- 跳过仅保留模块与 WebUI**），如只需独立模块也可直接刷入 `Lite` 精简包。两者与 App 共用同一套运行时目录，状态双向同步。
@@ -109,9 +109,9 @@ adb shell su -c "ksud module install /data/local/tmp/TunClash-Module-Full-v1.6.9
 
 - **大圆环开关**：启动 / 暂停代理。暂停时内核保持运行（状态为「已暂停」），系统路由与流量恢复直连；再次点击即可秒级恢复。
 - **首页模式条**：规则 / 全局 / 直连，通过 `PATCH /configs` 即时生效，不重启内核。
-- **节点页与测速**：节点页「全部测速」并发测试当前策略组所有叶子节点且不改变当前选中项；首页「一键测速」会自动切换到最快可用节点；点击任意延迟徽章可单测该节点。
+- **节点页与测速**：节点页「全部测速」并发测试当前策略组所有叶子节点且不改变当前选中项；首页「一键测速」在当前主策略组选中 `url-test` 自动测速组时会自动刷新组内最优节点并保持绑定关系，手动节点模式下自动切换到最快可用节点；切节点时定向断开旧代理长连接立即生效且不打断国内直连。
 - **订阅整合**：「订阅 → 整合全部节点」将多个订阅合并去重并按地区分组，生成一份独立的「聚合节点」配置。
-- **分应用代理**：「设置 → 分应用代理」支持黑名单（选中应用直连）与白名单（仅选中应用走代理），通过 TUN 层 `include-uid` / `exclude-uid` 生效并热重载。
+- **分应用代理**：「设置 → 分应用代理」支持黑名单（选中应用直连）与白名单（仅选中应用走代理），支持主空间与双开/应用分身/工作资料多用户独立勾选与智能排序；白名单自动启用 `gVisor` 栈，分应用模式自动启用 `redir-host` 真实 IP 隔离与 `pref 8995` Fake-IP 防黑洞兜底。
 - **平台检测**：「首页 → 平台检测」并行探测 10 个常用平台连通性与延迟，支持一键遮罩出口 IP。
 - **场景策略**：「设置 → 场景策略」按 Wi-Fi SSID 自动切换模式，支持一键加入当前 Wi-Fi 到名单；非 Wi-Fi 支持规则 / 全局 / 直连三选一。修改策略实时生效且不断流，手动在首页切换模式会临时优先，待切换网络或更新策略后恢复自动。
 - **连接管理**：首页点击「活跃连接」进入，可按全部 / 代理 / 直连及关键词筛选，展开任意连接后支持「应用走代理」或「域名加规则」。
@@ -216,7 +216,7 @@ WebUI 能力：
 - **活跃连接**：查看实时活跃连接、按全部 / 代理 / 直连及域名 / IP / 应用 / 规则关键字筛选、显示应用进程名与出站链路，支持单条或全部断开
 - **运行诊断**：采集模块与内核版本、出站路由模式、TUN 协议栈、热点共享、IPv6 隧道拦截、table 2022 策略规则数、冲突 TUN、ADBlocker 共存范围提醒与最近配置校验结果，支持一键复制脱敏排查报告
 - **节点**：策略组切换、节点搜索、按延迟排序、点选切换、整组并发测速（HTTPS 8 秒超时）
-- **订阅**：支持 Clash YAML 与主流分享链接订阅（`vless://` / `vmess://` / `trojan://` / `ss://` / `hysteria2://` / `tuic://` / `anytls://`），支持后台定时自动更新与内容未变免重载，校验失败时展示具体报错并保留原配置，支持多订阅 provider 汇总、自签名证书跳过校验、单条删除与全部更新
+- **订阅**：支持 Clash YAML（含多行块式与单行流式节点）与主流分享链接订阅（`vless://` / `vmess://` / `trojan://` / `ss://` / `hysteria2://` / `tuic://` / `anytls://` / `socks5://`），支持后台定时自动更新与内容未变免重载，校验失败时展示具体报错并保留原配置，支持多订阅 provider 汇总、自签名证书跳过校验、单条删除与全部更新
 - **日志**：实时查看内核日志，每 3 秒自动刷新
 - **主题**：右上角 ☾ / ☀ 切换深色与浅色主题并持久化记忆
 

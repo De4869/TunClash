@@ -279,6 +279,8 @@ class SettingsViewModel(
 
 class LogsViewModel(private val coreRepo: CoreRepository) : ViewModel() {
     val logsState: StateFlow<List<String>> = coreRepo.logsState
+    val coreState: StateFlow<CoreUiState> = coreRepo.coreState
+    fun loadPersistedLogs() = coreRepo.loadPersistedLogs()
     fun clearLogs() = coreRepo.clearLogs()
 }
 

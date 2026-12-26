@@ -5,6 +5,7 @@ import com.mihomo.tproxy.BuildConfig
 import com.mihomo.tproxy.HandoffNotifier
 import com.mihomo.tproxy.HandoffOverlay
 import com.mihomo.tproxy.SubAutoUpdateScheduler
+import com.mihomo.tproxy.core.AppInventory
 import com.mihomo.tproxy.core.BackgroundKeepAlive
 import com.mihomo.tproxy.core.ConfigComposer
 import com.mihomo.tproxy.core.CoreManager
@@ -136,6 +137,61 @@ class CoreRepository(
         private const val POLL_HEAVY_EVERY = 3
         /** Reuse a successful update check for an hour. */
         private const val APP_UPDATE_TTL_MS = 60L * 60L * 1000L
+
+        private val LOGFMT_TIME_RE = Regex("""time="[^"]*T(\d{2}:\d{2}:\d{2})[^"]*"""")
+        private val LOGFMT_LEVEL_RE = Regex("""\blevel=(\w+)""")
+        private val LOGFMT_MSG_RE = Regex("""\bmsg="((?:\\.|[^"])*)"""")
+
+        internal data class SpeedTestPlan(
+            val probeGroup: String,
+            val autoSelectBest: Boolean,
+            val refreshUrlTestGroup: String? = null
+        )
+
+        /**
+         * Decides what "一键测速" should do:
+         * - When the main selector currently points at a `URLTest` group (or is itself `URLTest`),
+         *   re-probe that `URLTest` group in place so Mihomo picks the fastest leaf without
+         *   overwriting the parent selector's binding (Issue #27).
+         * - Otherwise probe leaf nodes of the main selector and switch directly to the fastest one.
+         */
+        internal fun resolveSpeedTestPlan(groups: List<GroupInfo>): SpeedTestPlan? {
+            val byName = groups.associateBy { it.name }
+            val main = byName[ConfigComposer.TARGET]
+                ?: groups.firstOrNull { it.type == "Selector" && it.name != "GLOBAL" }
+                ?: groups.firstOrNull { it.type.equals("URLTest", ignoreCase = true) }
+                ?: return null
+            if (main.type.equals("URLTest", ignoreCase = true)) {
+                return SpeedTestPlan(
+                    probeGroup = main.name,
+                    autoSelectBest = false,
+                    refreshUrlTestGroup = main.name
+                )
+            }
+            val selectedChild = byName[main.now]
+            if (selectedChild != null && selectedChild.type.equals("URLTest", ignoreCase = true)) {
+                return SpeedTestPlan(
+                    probeGroup = selectedChild.name,
+                    autoSelectBest = false,
+                    refreshUrlTestGroup = selectedChild.name
+                )
+            }
+            return SpeedTestPlan(probeGroup = main.name, autoSelectBest = true, refreshUrlTestGroup = null)
+        }
+
+        /** Converts a persisted `core.log` line into the UI ring-buffer `"HH:mm:ss|level|msg"` format. */
+        internal fun parsePersistedLogLine(raw: String): String {
+            val trimmed = raw.trim()
+            val time = LOGFMT_TIME_RE.find(trimmed)?.groupValues?.get(1) ?: "--:--:--"
+            val level = LOGFMT_LEVEL_RE.find(trimmed)?.groupValues?.get(1)?.lowercase(Locale.US) ?: "info"
+            val msgMatch = LOGFMT_MSG_RE.find(trimmed)
+            val payload = if (msgMatch != null) {
+                msgMatch.groupValues[1].replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                trimmed
+            }
+            return "$time|$level|$payload"
+        }
     }
 
     private val engineMutex = Mutex()
@@ -143,6 +199,12 @@ class CoreRepository(
     private val logRingBuffer = ArrayDeque<String>(400)
     @Volatile
     private var logDirty = false
+
+    @Volatile
+    private var cachedInstalledVersion: String = ""
+
+    @Volatile
+    private var profileActivateSeq: Long = 0L
 
     @Volatile
     private var isForeground = false
@@ -282,6 +344,7 @@ class CoreRepository(
         // policy rules behind while nothing is listening: clean up before starting.
         if (!core.status()) core.cleanupStaleRouting()
         if (!ensureInstalled()) return
+        refreshInstalledVersion()
         val bootSettings = settingsRepo.settings.value
         core.syncNotifyFlag(bootSettings.notifyNetworkSwitch || bootSettings.overlayNetworkSwitch)
         core.syncAutoFailoverFlag(bootSettings.autoFailover)
@@ -652,10 +715,25 @@ class CoreRepository(
         }
     }
 
+    private fun refreshInstalledVersion(): String {
+        val v = core.installedVersion()
+            .ifBlank { core.binaryVersion().orEmpty() }
+            .removePrefix("v")
+            .trim()
+        if (v.isNotBlank()) cachedInstalledVersion = v
+        return cachedInstalledVersion
+    }
+
     fun refreshStatus(light: Boolean = false) {
         val apiVersion = api.version()
         val running = apiVersion != null || core.status()
-        val version = apiVersion ?: (if (running) api.version() ?: "" else "")
+        val liveVersion = apiVersion ?: (if (running) api.version().orEmpty() else "")
+        if (liveVersion.isNotBlank()) {
+            cachedInstalledVersion = liveVersion.removePrefix("v").trim()
+        }
+        val version = liveVersion.ifBlank {
+            cachedInstalledVersion.ifBlank { refreshInstalledVersion() }
+        }
         val savedMode = settingsRepo.settings.value.mode
         val liveConfig = if (running) api.configs() else null
         val coreMode = liveConfig?.optString("mode") ?: savedMode
@@ -775,11 +853,46 @@ class CoreRepository(
         }
     }
 
-    private fun resolveUids(packages: Set<String>): Set<Int> {
-        val pm = app.packageManager
-        return packages.mapNotNull { p ->
-            runCatching { pm.getApplicationInfo(p, 0).uid }.getOrNull()
-        }.toSet()
+    private fun resolveUids(packages: Set<String>): Set<Int> =
+        AppInventory.resolveUids(app, packages)
+
+    /** Closes only active proxy connections so domestic DIRECT sessions (e.g. WeChat) stay intact. */
+    private suspend fun closeProxyConnections() {
+        val arr = api.connections()?.optJSONArray("connections") ?: return
+        val ids = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isBlank()) continue
+            val chains = o.optJSONArray("chains")
+            var isDirect = false
+            if (chains != null) {
+                for (c in 0 until chains.length()) {
+                    if (chains.optString(c).equals("DIRECT", ignoreCase = true)) {
+                        isDirect = true
+                        break
+                    }
+                }
+            }
+            if (!isDirect) ids += id
+        }
+        if (ids.isEmpty()) return
+        coroutineScope {
+            val sem = Semaphore(8)
+            ids.take(64).map { id ->
+                async(Dispatchers.IO) {
+                    sem.withPermit { api.closeConnection(id) }
+                }
+            }.awaitAll()
+        }
+    }
+
+    private suspend fun waitTunHealthy(maxAttempts: Int = 8): Boolean {
+        repeat(maxAttempts) { i ->
+            if (core.isTunHealthy()) return true
+            if (i < maxAttempts - 1) delay(180)
+        }
+        return core.isTunHealthy()
     }
 
     private fun writeValidated(yaml: String): Boolean {
@@ -843,12 +956,26 @@ class CoreRepository(
     /** Must be called while holding [engineMutex]. */
     private suspend fun startEngineLocked(): Boolean {
         if (api.version() == null && !core.status()) {
+            core.checkPortConflict()?.let { conflict ->
+                emitMessage("启动失败：端口 $conflict 已被其他应用占用，请先关闭其他代理软件")
+                loadPersistedLogsNow()
+                return false
+            }
             val yaml = profileRepo.composeActive(::resolveUids)
             if (!writeValidated(yaml)) return false
             core.syncTetherMode(settingsRepo.settings.value.tetherMode, applyNow = false)
             val r = core.start()
             if (!r.ok) {
-                emitMessage("启动失败: " + r.message)
+                val conflict = r.out.lineSequence()
+                    .firstOrNull { it.startsWith("port_conflict:") }
+                    ?.removePrefix("port_conflict:")
+                    ?.trim()
+                if (!conflict.isNullOrBlank()) {
+                    emitMessage("启动失败：端口 $conflict 已被其他应用占用，请先关闭其他代理软件")
+                } else {
+                    emitMessage("启动失败: " + r.message)
+                }
+                loadPersistedLogsNow()
                 return false
             }
             var ok = false
@@ -858,6 +985,7 @@ class CoreRepository(
             }
             if (!ok) {
                 emitMessage("内核未响应，请查看日志")
+                loadPersistedLogsNow()
                 // It may have created the TUN and rules before failing to answer; stop
                 // so the device keeps working on direct networking.
                 expectingStop = true
@@ -1022,11 +1150,34 @@ class CoreRepository(
         scope.launch {
             try {
                 manualModeOverride = true
+                val prevMode = settingsRepo.settings.value.mode
                 settingsRepo.setPaused(false)
                 core.clearPauseFlag()
                 val next = settingsRepo.settings.value.copy(mode = mode)
                 settingsRepo.updateSettings(next)
-                if (api.version() != null || core.status()) api.setMode(mode)
+                if (api.version() != null || core.status()) {
+                    if (mode == "global") {
+                        val groups = _proxiesState.value.groups
+                        val globalGroup = groups.firstOrNull { it.name == "GLOBAL" }
+                        if (globalGroup != null && (
+                                globalGroup.now.isBlank() ||
+                                    globalGroup.now.equals("DIRECT", ignoreCase = true) ||
+                                    globalGroup.now.equals("REJECT", ignoreCase = true)
+                                )
+                        ) {
+                            val preferred = activeMainGroupName().takeIf { it in globalGroup.nodes }
+                                ?: resolveActiveLeafNode(groups).takeIf { it.isNotBlank() && it in globalGroup.nodes }
+                            if (preferred != null) api.select("GLOBAL", preferred)
+                        }
+                    }
+                    api.setMode(mode)
+                    if (mode == "global" && prevMode != "global") {
+                        api.closeAllConnections()
+                    } else {
+                        closeProxyConnections()
+                    }
+                }
+                lastIpNodeKey = ""
                 _coreState.update { it.copy(mode = mode, paused = false) }
             } finally {
                 onComplete()
@@ -1082,6 +1233,30 @@ class CoreRepository(
             emitMessage("设置已保存，启动内核后生效")
             return@withLock true
         }
+        // Switching between all-apps (fake-ip) and per-app (redir-host), or flipping whitelist/blacklist
+        // changes TUN stack and UID routing rules fundamentally; do a clean restart + netd DNS flush.
+        val perAppModeFlipped = prevSettings.perAppEnabled != s.perAppEnabled ||
+            (s.perAppEnabled && prevSettings.perAppWhitelist != s.perAppWhitelist)
+        if (perAppModeFlipped) {
+            settingsRepo.updateSettings(s)
+            core.syncTetherMode(s.tetherMode, applyNow = false)
+            expectingStop = true
+            try { core.stop() } finally { expectingStop = false }
+            delay(250)
+            val restarted = startEngineLocked()
+            core.flushNetdDns()
+            if (restarted) {
+                if (settingsRepo.paused.value) api.setMode("direct") else applyCurrentNetworkPolicy()
+                refreshStatus(light = true)
+                return@withLock true
+            }
+            // Roll back on cold-restart failure so the user is not left offline.
+            settingsRepo.updateSettings(prevSettings)
+            previousConfigRestore(previous)
+            startEngineLocked()
+            emitMessage("切换分应用模式失败，已恢复原配置")
+            return@withLock false
+        }
         val uplink = NetworkRecovery.currentUplinkInterface(app)
         val markRouting = isMarkRoutingReadyCached(api.configs(), force = true)
         val reloadPath = core.prepareReloadConfig(uplink, markRouting)
@@ -1092,9 +1267,16 @@ class CoreRepository(
         }
         if (reloaded) {
             settingsRepo.updateSettings(s)
-            alignOutboundRouting()
-            core.syncIpv6()
-            core.syncTetherMode(s.tetherMode, applyNow = true)
+            if (!waitTunHealthy()) {
+                expectingStop = true
+                try { core.stop() } finally { expectingStop = false }
+                delay(250)
+                startEngineLocked()
+            } else {
+                alignOutboundRouting()
+                core.syncIpv6()
+                core.syncTetherMode(s.tetherMode, applyNow = true)
+            }
             val dnsOrFakeIpChanged = prevSettings.dnsPreset != s.dnsPreset ||
                 prevSettings.customDns != s.customDns ||
                 prevSettings.ipv6 != s.ipv6 ||
@@ -1109,6 +1291,7 @@ class CoreRepository(
             if (routingChanged) {
                 api.closeAllConnections()
                 api.flushDnsCache()
+                core.flushNetdDns()
             }
             if (dnsOrFakeIpChanged) {
                 api.flushFakeIpCache()
@@ -1139,9 +1322,16 @@ class CoreRepository(
     }
 
     fun activateProfile(id: String) {
+        val seq = ++profileActivateSeq
         settingsRepo.setActiveId(id)
         scope.launch {
+            // Debounce rapid clicks across subscriptions so the kernel reloads only once for the final choice.
+            if (_coreState.value.coreRunning) {
+                delay(300)
+                if (profileActivateSeq != seq) return@launch
+            }
             engineMutex.withLock {
+                if (profileActivateSeq != seq) return@withLock
                 _coreState.update { it.copy(busy = true) }
                 try {
                     val name = settingsRepo.profile(id)?.name ?: ""
@@ -1162,11 +1352,11 @@ class CoreRepository(
                     } finally {
                         core.cleanupReloadConfig()
                     }
-                    delay(600)
-                    if (!reloaded) {
+                    val healthyAfterReload = reloaded && waitTunHealthy()
+                    if (!healthyAfterReload) {
                         expectingStop = true
                         try { core.stop() } finally { expectingStop = false }
-                        delay(400)
+                        delay(300)
                         if (!startEngineLocked()) {
                             emitMessage("切换失败：内核重启失败")
                             return@withLock
@@ -1175,16 +1365,17 @@ class CoreRepository(
                     settingsRepo.setPaused(false)
                     core.clearPauseFlag()
                     // Re-verify mark bypass (or fallback pin) and sync IPv6/tether rules after reload.
-                    if (reloaded) {
+                    if (healthyAfterReload) {
                         alignOutboundRouting()
                         core.syncIpv6()
                         core.syncTetherMode(settingsRepo.settings.value.tetherMode, applyNow = true)
                         api.closeAllConnections()
                         api.flushDnsCache()
+                        core.flushNetdDns()
                     }
                     val mode = desiredMode()
                     val modeApplied = api.setMode(mode)
-                    delay(300)
+                    delay(250)
                     refreshProxies()
                     if (modeApplied) _coreState.update { it.copy(mode = mode, paused = false) }
                     emitMessage("已切换到「$name」· ${_proxiesState.value.nodes.size} 个节点")
@@ -1266,8 +1457,13 @@ class CoreRepository(
     }
 
     fun selectNode(group: String, node: String) {
+        // Optimistic UI update so the selected checkmark flips in 0ms.
+        _proxiesState.update { st ->
+            st.copy(groups = st.groups.map { g -> if (g.name == group) g.copy(now = node) else g })
+        }
         scope.launch {
             api.select(group, node)
+            closeProxyConnections()
             lastIpNodeKey = ""
             _outboundIpState.value = OutboundIpState()
             delay(120)
@@ -1291,18 +1487,21 @@ class CoreRepository(
     fun speedTestAll() {
         scope.launch {
             if (_proxiesState.value.groups.isEmpty()) refreshProxies()
-            val group = _proxiesState.value.groups.firstOrNull { it.name == ConfigComposer.TARGET }
-                ?: _proxiesState.value.groups.firstOrNull { it.type == "Selector" && it.name != "GLOBAL" }
-            if (group == null) {
+            val plan = resolveSpeedTestPlan(_proxiesState.value.groups)
+            if (plan == null) {
                 emitMessage(if (coreReachable()) "还没有可测速的策略组，请先导入订阅" else "内核未启动，请先开启代理")
                 return@launch
             }
-            launchSpeedTest(group.name, autoSelectBest = true)
+            launchSpeedTest(
+                groupName = plan.probeGroup,
+                autoSelectBest = plan.autoSelectBest,
+                refreshUrlTestGroup = plan.refreshUrlTestGroup
+            )
         }
     }
 
     fun speedTestGroup(groupName: String, autoSelectBest: Boolean = false) {
-        scope.launch { launchSpeedTest(groupName, autoSelectBest) }
+        scope.launch { launchSpeedTest(groupName, autoSelectBest, refreshUrlTestGroup = null) }
     }
 
     /**
@@ -1385,12 +1584,20 @@ class CoreRepository(
                     "显式绑定网卡 ($bound)"
                 else -> "未绑定（建议重启内核）"
             }
-            val effectiveStack = tunStack.ifBlank { settingsRepo.settings.value.tunStack }
-            val tunStackRow = if (effectiveStack.equals("system", ignoreCase = true)) {
-                "$effectiveStack（建议改为 Mixed 以提升 UDP 兼容性）"
-            } else {
-                effectiveStack
+            val curSettings = settingsRepo.settings.value
+            val effectiveStack = tunStack.ifBlank {
+                if (curSettings.perAppEnabled && curSettings.perAppWhitelist) "gvisor" else curSettings.tunStack
             }
+            val tunStackRow = when {
+                curSettings.perAppEnabled && curSettings.perAppWhitelist ->
+                    "$effectiveStack（白名单自动 gVisor + 真实 IP 隔离）"
+                curSettings.perAppEnabled ->
+                    "$effectiveStack（分应用真实 IP 隔离）"
+                effectiveStack.equals("system", ignoreCase = true) ->
+                    "$effectiveStack（建议改为 Mixed 以提升 UDP 兼容性）"
+                else -> effectiveStack
+            }
+            val portConflict = if (api.version() != null) null else core.checkPortConflict()
             val abdRow = when {
                 kv["abd"] != "running" -> "无"
                 kv["abdscope"] == "all" ->
@@ -1399,9 +1606,10 @@ class CoreRepository(
             }
             val rows = buildList {
                 add("应用版本" to BuildConfig.VERSION_NAME)
-                add("内核版本" to kv["core"].orEmpty().ifBlank { core.installedVersion().ifBlank { "-" } })
+                add("内核版本" to kv["core"].orEmpty().ifBlank { refreshInstalledVersion().ifBlank { "-" } })
                 add("内核状态" to if (api.version() != null) "运行中（API 正常）" else kv["running"].orEmpty().ifBlank { "未运行" })
                 add("内置内核" to bundledCoreVersion)
+                add("端口冲突检测" to (portConflict?.let { "端口 $it 已被占用（请先关闭其他代理）" } ?: "正常（7890 / 9090 可用）"))
                 add("Android 当前网络" to uplink.ifBlank { "-" })
                 add("内核出站路由" to outboundRoutingRow)
                 add("TUN 协议栈" to tunStackRow)
@@ -1418,7 +1626,6 @@ class CoreRepository(
                         "受系统省电限制（建议设为无限制）"
                     }
                 )
-                val curSettings = settingsRepo.settings.value
                 val handoffOn = curSettings.notifyNetworkSwitch || curSettings.overlayNetworkSwitch
                 add(
                     "切网提醒通道" to when {
@@ -1503,15 +1710,23 @@ class CoreRepository(
         return leaves.filter { it != "DIRECT" && it != "REJECT" && it != "GLOBAL" }
     }
 
-    private suspend fun launchSpeedTest(groupName: String, autoSelectBest: Boolean) {
+    private suspend fun launchSpeedTest(
+        groupName: String,
+        autoSelectBest: Boolean,
+        refreshUrlTestGroup: String? = null
+    ) {
         speedTestJob?.cancel()
-        val job = scope.launch { runSpeedTest(groupName, autoSelectBest) }
+        val job = scope.launch { runSpeedTest(groupName, autoSelectBest, refreshUrlTestGroup) }
         speedTestJob = job
         job.join()
     }
 
     /** Tests [groupName]'s leaf nodes in parallel (bounded), reporting progress as it goes. */
-    private suspend fun runSpeedTest(groupName: String, autoSelectBest: Boolean) = coroutineScope {
+    private suspend fun runSpeedTest(
+        groupName: String,
+        autoSelectBest: Boolean,
+        refreshUrlTestGroup: String? = null
+    ) = coroutineScope {
         if (groupName.isBlank()) {
             emitMessage("请先选择要测速的策略组")
             return@coroutineScope
@@ -1604,9 +1819,23 @@ class CoreRepository(
             emitMessage("全部节点超时（${"%.1f".format(elapsedSec)}s），请检查订阅或网络")
             return@coroutineScope
         }
-        if (autoSelectBest) {
+        if (refreshUrlTestGroup != null) {
+            // Re-trigger Mihomo's native url-test evaluation so it updates the group's winner
+            // while keeping the parent selector group bound to this url-test group (Issue #27).
+            api.groupDelay(refreshUrlTestGroup, timeoutMs = SPEED_TEST_TIMEOUT_MS)
+            delay(200)
+            refreshProxies()
+            closeProxyConnections()
+            lastIpNodeKey = ""
+            val refreshed = _proxiesState.value.groups.firstOrNull { it.name == refreshUrlTestGroup }
+            val picked = refreshed?.now.orEmpty().ifBlank { best.key }
+            val pickedMs = delays[picked] ?: best.value
+            emitMessage("已刷新「$refreshUrlTestGroup」自动优选：$picked · ${pickedMs}ms")
+        } else if (autoSelectBest) {
             val selected = selectBestInGroup(groupName, best.key)
             if (selected) {
+                closeProxyConnections()
+                lastIpNodeKey = ""
                 delay(200)
                 refreshProxies()
                 emitMessage("已自动选择最快节点：${best.key} · ${best.value}ms")
@@ -1866,7 +2095,10 @@ class CoreRepository(
                 emitMessage("检查失败：无法访问 GitHub（可先开启代理再试）")
                 return@launch
             }
-            val current = core.installedVersion().ifBlank { core.bundledVersion() }
+            val current = refreshInstalledVersion().ifBlank { core.bundledVersion() }
+            if (!_coreState.value.coreRunning) {
+                _coreState.update { it.copy(version = current) }
+            }
             if (CoreUpdater.isNewer(rel.version, current)) {
                 _updateState.update { it.copy(coreUpdateVersion = rel.version, coreUpdateUrl = rel.url, coreUpdateSize = rel.size) }
                 emitMessage("发现新内核 ${rel.version}")
@@ -1921,15 +2153,21 @@ class CoreRepository(
                     val expected = version.removePrefix("v")
                     if (startEngineLocked() && core.binaryVersion() == expected) {
                         core.clearBackup()
+                        cachedInstalledVersion = expected
+                        _coreState.update { it.copy(version = expected) }
                         _updateState.update { it.copy(coreUpdateVersion = "", coreUpdateUrl = "", coreUpdateSize = 0L) }
+                        refreshStatus(light = true)
                         emitMessage("内核已更新到 $version")
                     } else if (core.restoreBackup()) {
                         emitMessage("新内核启动失败，正在回滚…")
                         expectingStop = true
                         val rollbackStopped = try { stopEngineAndWait() } finally { expectingStop = false }
+                        refreshInstalledVersion()
                         if (rollbackStopped && startEngineLocked()) {
+                            refreshStatus(light = true)
                             emitMessage("已回滚到上一个可用内核")
                         } else {
+                            refreshStatus(light = true)
                             emitMessage("回滚后仍启动失败，请在设置里重新安装内核")
                         }
                     } else {
@@ -2096,11 +2334,37 @@ class CoreRepository(
         }
     }
 
+    private fun loadPersistedLogsNow() {
+        val raw = core.tailLog(200)
+        if (raw.isBlank()) return
+        val parsed = raw.lineSequence()
+            .filter { it.isNotBlank() }
+            .map { parsePersistedLogLine(it) }
+            .toList()
+        if (parsed.isEmpty()) return
+        val snapshot = synchronized(logBufferLock) {
+            if (_coreState.value.coreRunning && logRingBuffer.isNotEmpty()) {
+                return
+            }
+            logRingBuffer.clear()
+            parsed.takeLast(400).forEach { logRingBuffer.addLast(it) }
+            logDirty = false
+            logRingBuffer.toList()
+        }
+        _logsState.value = snapshot
+    }
+
+    /** Loads persisted `core.log` lines when the live stream is empty or core is stopped (Issue #28). */
+    fun loadPersistedLogs() {
+        scope.launch { loadPersistedLogsNow() }
+    }
+
     fun clearLogs() {
         synchronized(logBufferLock) {
             logRingBuffer.clear()
             logDirty = false
         }
         _logsState.value = emptyList()
+        scope.launch { core.clearLog() }
     }
 }

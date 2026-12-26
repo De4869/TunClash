@@ -380,17 +380,18 @@ rules:
         assertTrue(outGoogle.contains("auto-detect-interface: false"))
         assertTrue(outGoogle.contains("routing-mark: 16777216"))
         assertTrue(outGoogle.contains("default-nameserver:\n    - \"223.5.5.5#disable-ipv6=true\""))
-        assertTrue(outGoogle.contains("proxy-server-nameserver:\n    - \"223.5.5.5#disable-ipv6=true\""))
-        assertTrue(outGoogle.contains("direct-nameserver:\n    - \"223.5.5.5#disable-ipv6=true\""))
+        assertTrue(outGoogle.contains("proxy-server-nameserver:\n    - \"https://223.5.5.5/dns-query#disable-ipv6=true\""))
+        assertTrue(outGoogle.contains("direct-nameserver:\n    - \"https://223.5.5.5/dns-query#disable-ipv6=true\""))
         val nameserverSection = outGoogle.substringAfter("  nameserver:\n").substringBefore("  fallback:")
-        assertTrue(nameserverSection.contains("https://dns.alidns.com/dns-query#DIRECT&disable-ipv6=true"))
+        assertTrue(nameserverSection.contains("https://223.5.5.5/dns-query#DIRECT&disable-ipv6=true"))
+        assertTrue(nameserverSection.contains("https://1.12.12.12/dns-query#DIRECT&disable-ipv6=true"))
         assertTrue(nameserverSection.contains("223.5.5.5#DIRECT&disable-ipv6=true"))
 
         val outIpv6On = ConfigComposer.compose(clashSub, settings.copy(ipv6 = true))
         assertTrue(outIpv6On.contains("default-nameserver:\n    - \"223.5.5.5\""))
-        assertTrue(outIpv6On.contains("proxy-server-nameserver:\n    - \"223.5.5.5\""))
-        assertTrue(outIpv6On.contains("direct-nameserver:\n    - \"223.5.5.5\""))
-        assertTrue(outIpv6On.contains("https://dns.alidns.com/dns-query#DIRECT"))
+        assertTrue(outIpv6On.contains("proxy-server-nameserver:\n    - \"https://223.5.5.5/dns-query\""))
+        assertTrue(outIpv6On.contains("direct-nameserver:\n    - \"https://223.5.5.5/dns-query\""))
+        assertTrue(outIpv6On.contains("https://223.5.5.5/dns-query#DIRECT"))
         assertFalse(outIpv6On.contains("disable-ipv6=true"))
 
         val outCf = ConfigComposer.compose(clashSub, settings.copy(dnsPreset = "cf"))
@@ -471,6 +472,80 @@ rules:
         assertTrue(out.contains("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"))
         assertTrue(out.contains("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"))
         assertTrue(out.indexOf("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve") < out.indexOf("MATCH,PROXY"))
+    }
+
+    @Test
+    fun perAppWhitelistForcesGvisorRedirHostAndEmptySentinel() {
+        val wl = settings.copy(
+            perAppEnabled = true,
+            perAppWhitelist = true,
+            tunStack = "mixed",
+            perAppUids = setOf(10234, 99910234)
+        )
+        val out = ConfigComposer.compose(clashSub, wl)
+        assertTrue(out.contains("stack: gvisor"))
+        assertTrue(out.contains("enhanced-mode: redir-host"))
+        assertFalse(out.contains("fake-ip-range:"))
+        assertTrue(out.contains("include-uid:"))
+        assertTrue(out.contains("    - 10234"))
+        assertTrue(out.contains("    - 99910234"))
+
+        val emptyWl = wl.copy(perAppUids = emptySet(), tetherMode = "off")
+        val emptyOut = ConfigComposer.compose(clashSub, emptyWl)
+        assertTrue(emptyOut.contains("include-uid:"))
+        assertTrue(emptyOut.contains("    - ${ConfigComposer.EMPTY_WHITELIST_UID}"))
+
+        val bl = wl.copy(perAppWhitelist = false)
+        val blOut = ConfigComposer.compose(clashSub, bl)
+        assertTrue(blOut.contains("stack: mixed"))
+        assertTrue(blOut.contains("enhanced-mode: redir-host"))
+        assertTrue(blOut.contains("exclude-uid:"))
+
+        val allApps = ConfigComposer.compose(clashSub, settings.copy(perAppEnabled = false))
+        assertTrue(allApps.contains("enhanced-mode: fake-ip"))
+    }
+
+    @Test
+    fun lazyProbesAreEnforcedForGeneratedAndThirdPartyConfigs() {
+        val generated = ConfigComposer.compose(links, settings)
+        assertFalse(generated.contains("lazy: false"))
+        assertTrue(generated.contains("lazy: true"))
+
+        val eagerThirdParty = """
+proxy-providers:
+  sub: { type: http, path: ./sub.yaml, url: "https://example.com/sub", health-check: { enable: true, url: "https://www.gstatic.com/generate_204", interval: 300 } }
+proxies:
+  - { name: "HK 01", type: ss, server: hk.example.com, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: "AUTO", type: url-test, proxies: ["HK 01"], interval: 300, lazy: false }
+rules:
+  - MATCH,AUTO
+""".trimIndent()
+        val tamed = ConfigComposer.compose(eagerThirdParty, settings)
+        assertFalse(tamed.contains("lazy: false"))
+        assertTrue(tamed.contains("lazy: true"))
+    }
+
+    @Test
+    fun socks5ShareLinksProduceValidProxyBlocks() {
+        val b64Cred = Base64.getEncoder().encodeToString("alice:s3cr3t".toByteArray())
+        val raw = listOf(
+            "socks5://user:pass%401@hk.example.com:1080#HK-Socks",
+            "socks5://open.example.com:1081#Open-Socks",
+            "socks://$b64Cred@[2001:db8::1]:1082?tls=1&insecure=1#V6-Socks"
+        ).joinToString("\n")
+        assertTrue(ShareLinks.looksLikeLinks(raw))
+        assertEquals(3, ConfigComposer.nodeCount(raw))
+        val out = ConfigComposer.compose(raw, settings)
+        assertTrue(out.contains("type: socks5"))
+        assertTrue(out.contains("username: \"user\""))
+        assertTrue(out.contains("password: \"pass@1\""))
+        assertTrue(out.contains("server: \"open.example.com\""))
+        assertTrue(out.contains("port: 1081"))
+        assertTrue(out.contains("username: \"alice\""))
+        assertTrue(out.contains("password: \"s3cr3t\""))
+        assertTrue(out.contains("server: \"2001:db8::1\""))
+        assertTrue(out.contains("skip-cert-verify: true"))
     }
 
     private fun dump(name: String, content: String) {

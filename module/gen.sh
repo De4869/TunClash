@@ -51,28 +51,71 @@ if [ -f "$LIST" ]; then
   done < "$LIST"
 fi
 
-# ---- merge every provider into one list, de-duplicated by name ----
+# ---- merge every provider into one list, de-duplicated by name (flow & block style) ----
 MERGE="$DATA/all.yaml"
 cat > "$DATA/dedupe.awk" <<'AWKEOF'
-BEGIN { Q = sprintf("%c", 39) }
+BEGIN {
+  Q = sprintf("%c", 39)
+  DQ = sprintf("%c", 34)
+  JUNK = "剩余流量|距离下次|套餐|到期|过期|已用流量|重置|官网|网址|建议每日|更新订阅|有超时|订阅|客服|试用|失联|公告|教程"
+  in_blk = 0; blk = ""; blk_name = ""
+}
+function unq(s) {
+  sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s)
+  if ((substr(s,1,1) == Q && substr(s,length(s),1) == Q) || (substr(s,1,1) == DQ && substr(s,length(s),1) == DQ)) {
+    s = substr(s, 2, length(s) - 2)
+  }
+  return s
+}
 function qv(line, key,   i, s, j) {
   i = index(line, key ": ")
   if (!i) return ""
   s = substr(line, i + length(key) + 2)
   if (substr(s, 1, 1) == Q) { s = substr(s, 2); j = index(s, Q); if (j) s = substr(s, 1, j - 1) }
+  else if (substr(s, 1, 1) == DQ) { s = substr(s, 2); j = index(s, DQ); if (j) s = substr(s, 1, j - 1) }
   else { j = index(s, ","); if (j) s = substr(s, 1, j - 1) }
   return s
 }
+function flush_blk() {
+  if (!in_blk) return
+  if (blk_name != "" && blk_name !~ JUNK && !(blk_name in seen)) {
+    seen[blk_name] = 1
+    printf "%s", blk
+  }
+  in_blk = 0; blk = ""; blk_name = ""
+}
+/^[ \t]*proxies:/ { flush_blk(); next }
 /^[ \t]*- \{/ {
+  flush_blk()
   line = $0; sub(/^[ \t]+/, "", line)
   n = qv(line, "name")
-  if (n ~ /剩余流量|距离下次|套餐|到期|过期|已用流量|重置|官网|网址|建议每日|更新订阅|有超时|订阅|客服|试用|失联|公告|教程/) next
-  # mihomo requires unique proxy names inside one provider, so de-duplicate by name
-  k = n
-  if (k in seen) next
-  seen[k] = 1
-  print line
+  if (n == "" || n ~ JUNK || (n in seen)) next
+  seen[n] = 1
+  print "  " line
+  next
 }
+/^[ \t]*- [A-Za-z0-9_-]+:/ {
+  flush_blk()
+  in_blk = 1
+  line = $0; sub(/\r$/, "", line)
+  blk = line "\n"
+  if (line ~ /^[ \t]*- name:/) {
+    s = line; sub(/^[ \t]*- name:[ \t]*/, "", s)
+    blk_name = unq(s)
+  }
+  next
+}
+in_blk && /^[ \t]+[^ \t]/ {
+  line = $0; sub(/\r$/, "", line)
+  blk = blk line "\n"
+  if (blk_name == "" && line ~ /^[ \t]+name:/) {
+    s = line; sub(/^[ \t]+name:[ \t]*/, "", s)
+    blk_name = unq(s)
+  }
+  next
+}
+{ flush_blk() }
+END { flush_blk() }
 AWKEOF
 
 {
@@ -161,20 +204,23 @@ USECSV=$(echo $USED | tr ' ' ',')
   echo "    - \"223.5.5.5#disable-ipv6=true\""
   echo "    - \"119.29.29.29#disable-ipv6=true\""
   echo "  direct-nameserver:"
+  echo "    - \"https://223.5.5.5/dns-query#disable-ipv6=true\""
+  echo "    - \"https://1.12.12.12/dns-query#disable-ipv6=true\""
   echo "    - \"223.5.5.5#disable-ipv6=true\""
   echo "    - \"119.29.29.29#disable-ipv6=true\""
-  echo "    - \"https://dns.alidns.com/dns-query#disable-ipv6=true\""
   echo "  proxy-server-nameserver:"
+  echo "    - \"https://223.5.5.5/dns-query#disable-ipv6=true\""
+  echo "    - \"https://1.12.12.12/dns-query#disable-ipv6=true\""
   echo "    - \"223.5.5.5#disable-ipv6=true\""
   echo "    - \"119.29.29.29#disable-ipv6=true\""
-  echo "    - \"https://dns.alidns.com/dns-query#disable-ipv6=true\""
   echo "  nameserver:"
-  echo "    - \"https://dns.alidns.com/dns-query#DIRECT&disable-ipv6=true\""
-  echo "    - \"https://doh.pub/dns-query#DIRECT&disable-ipv6=true\""
+  echo "    - \"https://223.5.5.5/dns-query#DIRECT&disable-ipv6=true\""
+  echo "    - \"https://1.12.12.12/dns-query#DIRECT&disable-ipv6=true\""
   echo "    - \"223.5.5.5#DIRECT&disable-ipv6=true\""
+  echo "    - \"119.29.29.29#DIRECT&disable-ipv6=true\""
   echo "  fallback:"
-  echo "    - \"https://dns.google/dns-query\""
-  echo "    - \"https://cloudflare-dns.com/dns-query\""
+  echo "    - \"https://1.1.1.1/dns-query\""
+  echo "    - \"https://8.8.8.8/dns-query\""
   echo "  fallback-filter:"
   echo "    geoip: true"
   echo "    geoip-code: CN"
@@ -183,7 +229,7 @@ USECSV=$(echo $USED | tr ' ' ',')
   echo "      - 0.0.0.0/32"
   echo "      - 127.0.0.1/32"
   echo "  nameserver-policy:"
-  echo "    \"geosite:cn,private\": [\"https://dns.alidns.com/dns-query#DIRECT&disable-ipv6=true\", \"223.5.5.5#DIRECT&disable-ipv6=true\", \"119.29.29.29#DIRECT&disable-ipv6=true\"]"
+  echo "    \"geosite:cn,private\": [\"https://223.5.5.5/dns-query#DIRECT&disable-ipv6=true\", \"https://1.12.12.12/dns-query#DIRECT&disable-ipv6=true\", \"223.5.5.5#DIRECT&disable-ipv6=true\", \"119.29.29.29#DIRECT&disable-ipv6=true\"]"
   echo ""
   if [ -n "$USED" ]; then
     echo "proxy-providers:"
@@ -195,6 +241,7 @@ USECSV=$(echo $USED | tr ' ' ',')
     echo "      url: https://www.gstatic.com/generate_204"
     echo "      interval: 120"
     echo "      timeout: 2000"
+    echo "      lazy: true"
     echo "proxy-groups:"
     echo "  - name: 🚀 节点选择"
     echo "    type: select"
@@ -207,7 +254,7 @@ USECSV=$(echo $USED | tr ' ' ',')
     echo "    timeout: 2000"
     echo "    tolerance: 50"
     echo "    max-failed-times: 3"
-    echo "    lazy: false"
+    echo "    lazy: true"
     echo "    use: [all]"
     echo "  - name: 🔯 故障转移"
     echo "    type: fallback"
@@ -215,7 +262,7 @@ USECSV=$(echo $USED | tr ' ' ',')
     echo "    interval: 120"
     echo "    timeout: 2000"
     echo "    max-failed-times: 3"
-    echo "    lazy: false"
+    echo "    lazy: true"
     echo "    use: [all]"
     for r in "🇭🇰 香港:香港|港·|HK|Hong Kong" "🇯🇵 日本:日本|日·|JP|Japan|东京|大阪" "🇸🇬 新加坡:新加坡|新·|SG|Singapore|狮城" "🇺🇸 美国:美国|美·|US|United States|洛杉矶|圣何塞|盐湖城|凤凰城" "🇹🇼 台湾:台湾|台·|TW|Taiwan|台北" "🇰🇷 韩国:韩国|韩·|KR|Korea|首尔" "🇬🇧 英国:英国|英·|UK|London|伦敦" "🇩🇪 德国:德国|德·|DE|Germany|法兰克福" "🇫🇷 法国:法国|法·|FR|France|巴黎" "🇳🇱 荷兰:荷兰|NL|Amsterdam|阿姆斯特丹"; do
       n=${r%%:*}
@@ -227,7 +274,7 @@ USECSV=$(echo $USED | tr ' ' ',')
       echo "    timeout: 2000"
       echo "    tolerance: 50"
       echo "    max-failed-times: 3"
-      echo "    lazy: false"
+      echo "    lazy: true"
       echo "    use: [all]"
       echo "    filter: \"$f\""
     done

@@ -68,12 +68,19 @@ private enum class LogLevel(val label: String) { ALL("全部"), WARN("警告"), 
 @Composable
 fun LogsScreen(vm: LogsViewModel, onBack: () -> Unit) {
     val allLogs by vm.logsState.collectAsStateWithLifecycle()
+    val core by vm.coreState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var level by remember { mutableStateOf(LogLevel.ALL) }
     val cs = MaterialTheme.colorScheme
+
+    LaunchedEffect(core.coreRunning) {
+        if (!core.coreRunning || allLogs.isEmpty()) {
+            vm.loadPersistedLogs()
+        }
+    }
 
     val lines = remember(allLogs, query, level) {
         allLogs.filter { line ->
@@ -113,7 +120,7 @@ fun LogsScreen(vm: LogsViewModel, onBack: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("内核日志", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
                 Text(
-                    "${lines.size} / ${allLogs.size} 行 · 实时流",
+                    "${lines.size} / ${allLogs.size} 行 · " + if (core.coreRunning) "实时流" else "历史日志",
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = cs.onSurfaceVariant
                 )

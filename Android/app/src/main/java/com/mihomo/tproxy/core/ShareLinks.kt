@@ -5,7 +5,7 @@ import java.net.URLDecoder
 import java.util.Base64
 
 /**
- * Converts vmess / vless / trojan / ss / hysteria2 / tuic / anytls share links into
+ * Converts vmess / vless / trojan / ss / hysteria2 / tuic / anytls / socks5 share links into
  * Clash (mihomo) proxy YAML blocks, so every airport link actually works.
  */
 object ShareLinks {
@@ -16,7 +16,8 @@ object ShareLinks {
     fun isLink(s: String): Boolean =
         s.startsWith("vmess://") || s.startsWith("vless://") || s.startsWith("trojan://") ||
             s.startsWith("ss://") || s.startsWith("hysteria2://") || s.startsWith("hy2://") ||
-            s.startsWith("tuic://") || s.startsWith("hysteria://") || s.startsWith("anytls://")
+            s.startsWith("tuic://") || s.startsWith("hysteria://") || s.startsWith("anytls://") ||
+            s.startsWith("socks5://") || s.startsWith("socks5h://") || s.startsWith("socks://")
 
     /** Some airports hand out a base64 blob of share links. Unwrap it. */
     fun expand(text: String): String {
@@ -72,6 +73,9 @@ object ShareLinks {
             line.startsWith("hysteria://") -> hysteria(line.removePrefix("hysteria://"))
             line.startsWith("tuic://") -> tuic(line.removePrefix("tuic://"))
             line.startsWith("anytls://") -> anytls(line.removePrefix("anytls://"))
+            line.startsWith("socks5h://") -> socks5(line.removePrefix("socks5h://"))
+            line.startsWith("socks5://") -> socks5(line.removePrefix("socks5://"))
+            line.startsWith("socks://") -> socks5(line.removePrefix("socks://"))
             else -> null
         }
     }.getOrNull()
@@ -395,5 +399,63 @@ object ShareLinks {
         q(query, "idle-session-timeout").toIntOrNull()?.let { extra += "idle-session-timeout: $it" }
         q(query, "min-idle-session").toIntOrNull()?.let { extra += "min-idle-session: $it" }
         return sb(frag.ifBlank { host }, "anytls", host, port, extra)
+    }
+
+    /**
+     * Supports:
+     * - socks5://user:pass@host:port#name
+     * - socks5://host:port#name (no auth)
+     * - socks://base64(user:pass)@host:port#name
+     * - IPv6 hosts like socks5://user:pass@[2001:db8::1]:1080#name
+     */
+    private fun socks5(rest: String): String? {
+        val (body, frag) = nameAndFragment(rest)
+        val at = body.lastIndexOf('@')
+        val hostport = (if (at >= 0) body.substring(at + 1) else body)
+            .substringBefore('/').substringBefore('?')
+        val (host, port) = if (hostport.startsWith("[")) {
+            val close = hostport.indexOf(']')
+            if (close < 0) return null
+            val h = hostport.substring(1, close).trim()
+            val p = hostport.substring(close + 1).removePrefix(":").toIntOrNull() ?: 1080
+            h to p
+        } else if (hostport.contains(':')) {
+            hostport.substringBeforeLast(':').trim() to (hostport.substringAfterLast(':').toIntOrNull() ?: 1080)
+        } else {
+            hostport.trim() to 1080
+        }
+        if (host.isBlank()) return null
+
+        var username = ""
+        var password = ""
+        if (at >= 0) {
+            val rawCred = body.substring(0, at)
+            if (rawCred.contains(':')) {
+                username = URLDecoder.decode(rawCred.substringBefore(':'), "UTF-8")
+                password = URLDecoder.decode(rawCred.substringAfter(':'), "UTF-8")
+            } else if (rawCred.isNotBlank()) {
+                val decoded = String(b64(rawCred) ?: ByteArray(0), Charsets.UTF_8)
+                if (decoded.contains(':')) {
+                    username = decoded.substringBefore(':')
+                    password = decoded.substringAfter(':')
+                } else {
+                    username = URLDecoder.decode(rawCred, "UTF-8")
+                }
+            }
+        }
+        val query = "https://x/?" + body.substringAfter('?', "")
+        val extra = mutableListOf<String>()
+        if (username.isNotBlank()) extra += "username: " + Yaml.quote(username)
+        if (password.isNotBlank()) extra += "password: " + Yaml.quote(password)
+        val udp = q(query, "udp")
+        extra += "udp: " + if (udp == "0" || udp.equals("false", true)) "false" else "true"
+        val tls = q(query, "tls")
+        if (tls == "1" || tls.equals("true", true)) {
+            extra += "tls: true"
+            if (q(query, "insecure") == "1" || q(query, "allowInsecure") == "1") {
+                extra += "skip-cert-verify: true"
+            }
+        }
+        return sb(frag.ifBlank { host }, "socks5", host, port, extra)
     }
 }

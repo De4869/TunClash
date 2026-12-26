@@ -1,8 +1,6 @@
 package com.mihomo.tproxy.ui
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.HapticFeedbackConstants
@@ -12,6 +10,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -63,22 +63,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mihomo.tproxy.core.AppInstance
+import com.mihomo.tproxy.core.AppInventory
 import com.mihomo.tproxy.vm.SettingsViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-
-data class AppEntry(val pkg: String, val label: String, val system: Boolean)
-
-private fun loadApps(ctx: Context): List<AppEntry> = runCatching {
-    val pm = ctx.packageManager
-    pm.getInstalledApplications(PackageManager.GET_META_DATA)
-        .asSequence()
-        .filter { it.packageName != ctx.packageName }
-        .map { AppEntry(it.packageName, it.loadLabel(pm).toString(), (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0) }
-        .distinctBy { it.pkg }
-        .sortedBy { it.label }
-        .toList()
-}.getOrDefault(emptyList())
 
 private fun loadAppIconBitmap(ctx: Context, pkg: String, sizePx: Int = 96): ImageBitmap? = runCatching {
     val d = ctx.packageManager.getApplicationIcon(pkg)
@@ -93,24 +82,38 @@ private fun loadAppIconBitmap(ctx: Context, pkg: String, sizePx: Int = 96): Imag
 fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val view = LocalView.current
-    var apps by remember { mutableStateOf<List<AppEntry>?>(null) }
+    var apps by remember { mutableStateOf<List<AppInstance>?>(null) }
     var query by remember { mutableStateOf("") }
     var hideSystem by remember { mutableStateOf(true) }
     var onlySelected by remember { mutableStateOf(false) }
+    var onlyClones by remember { mutableStateOf(false) }
     val s by vm.settings.collectAsStateWithLifecycle()
+    var enabled by remember(s.perAppEnabled) { mutableStateOf(s.perAppEnabled) }
+    var whitelist by remember(s.perAppWhitelist) { mutableStateOf(s.perAppWhitelist) }
     var selected by remember(s.perAppPackages) { mutableStateOf(s.perAppPackages) }
     val cs = MaterialTheme.colorScheme
 
-    LaunchedEffect(Unit) { apps = withContext(Dispatchers.IO) { loadApps(ctx) } }
+    LaunchedEffect(Unit) { apps = withContext(Dispatchers.IO) { AppInventory.loadAll(ctx) } }
 
     fun saveAndExit() {
-        if (selected != s.perAppPackages) {
-            vm.applySettings(s.copy(perAppPackages = selected))
+        val changed = selected != s.perAppPackages ||
+            enabled != s.perAppEnabled ||
+            whitelist != s.perAppWhitelist
+        if (changed) {
+            vm.applySettings(
+                s.copy(
+                    perAppEnabled = enabled,
+                    perAppWhitelist = whitelist,
+                    perAppPackages = selected
+                )
+            )
         }
         onBack()
     }
 
     BackHandler { saveAndExit() }
+
+    val cloneCount = remember(apps) { apps?.count { it.userId > 0 } ?: 0 }
 
     Column(
         modifier = Modifier
@@ -125,8 +128,13 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text("分应用代理", style = MaterialTheme.typography.titleLarge, color = cs.onSurface)
+                val modeDesc = when {
+                    !enabled -> "全部应用走代理"
+                    whitelist -> "白名单：仅选中的应用走代理 · 已选 ${selected.size}"
+                    else -> "黑名单：选中的应用直连 · 已选 ${selected.size}"
+                }
                 Text(
-                    (if (s.perAppWhitelist) "白名单：仅选中的应用走代理" else "黑名单：选中的应用直连") + " · 已选 ${selected.size}",
+                    modeDesc,
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = cs.onSurfaceVariant
                 )
@@ -142,10 +150,38 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
 
         Spacer(Modifier.height(10.dp))
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = enabled && whitelist,
+                onClick = { enabled = true; whitelist = true },
+                label = { Text("仅选中走代理") },
+                shape = CircleShape
+            )
+            FilterChip(
+                selected = enabled && !whitelist,
+                onClick = { enabled = true; whitelist = false },
+                label = { Text("仅选中直连") },
+                shape = CircleShape
+            )
+            FilterChip(
+                selected = !enabled,
+                onClick = { enabled = false },
+                label = { Text("全部应用") },
+                shape = CircleShape
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
         TextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("搜索应用名称或包名", style = MaterialTheme.typography.bodyMedium) },
+            placeholder = { Text("搜索应用名、包名或 UID / 分身号", style = MaterialTheme.typography.bodyMedium) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(19.dp)) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
@@ -167,7 +203,12 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
 
         Spacer(Modifier.height(8.dp))
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             FilterChip(
                 selected = hideSystem,
                 onClick = { hideSystem = !hideSystem },
@@ -180,6 +221,22 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
                 label = { Text("仅看已选 (${selected.size})") },
                 shape = CircleShape
             )
+            if (cloneCount > 0) {
+                FilterChip(
+                    selected = onlyClones,
+                    onClick = { onlyClones = !onlyClones },
+                    label = { Text("分身 / 多开 ($cloneCount)") },
+                    shape = CircleShape
+                )
+            }
+            if (selected.isNotEmpty()) {
+                FilterChip(
+                    selected = false,
+                    onClick = { selected = emptySet() },
+                    label = { Text("清空已选") },
+                    shape = CircleShape
+                )
+            }
         }
 
         Spacer(Modifier.height(6.dp))
@@ -195,20 +252,29 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
                 ExpressiveLoadingIndicator(modifier = Modifier.size(36.dp), color = cs.primary)
             }
         } else {
-            val filtered = remember(list, query, selected, hideSystem, onlySelected) {
+            val trimmedQ = query.trim()
+            val filtered = remember(list, trimmedQ, selected, hideSystem, onlySelected, onlyClones) {
                 list.asSequence()
-                    .filter { !hideSystem || !it.system || selected.contains(it.pkg) }
-                    .filter { !onlySelected || selected.contains(it.pkg) }
-                    .filter { query.isBlank() || it.label.contains(query, true) || it.pkg.contains(query, true) }
-                    .sortedByDescending { selected.contains(it.pkg) }
+                    .filter { !hideSystem || !it.system || selected.contains(it.key) }
+                    .filter { !onlySelected || selected.contains(it.key) }
+                    .filter { !onlyClones || it.userId > 0 }
+                    .filter {
+                        trimmedQ.isBlank() ||
+                            it.label.contains(trimmedQ, true) ||
+                            it.pkg.contains(trimmedQ, true) ||
+                            it.uid.toString().contains(trimmedQ) ||
+                            (it.userId > 0 && it.userId.toString() == trimmedQ) ||
+                            it.userBadge.contains(trimmedQ, true)
+                    }
+                    .sortedWith(AppInventory.appPickerComparator(selected))
                     .toList()
             }
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(bottom = 32.dp)
             ) {
-                items(filtered, key = { it.pkg }) { app ->
-                    val checked = selected.contains(app.pkg)
+                items(filtered, key = { it.key }) { app ->
+                    val checked = selected.contains(app.key)
                     val corner by animateDpAsState(
                         targetValue = if (checked) 22.dp else 16.dp,
                         animationSpec = ExpressiveMotion.fastSpatial(),
@@ -243,7 +309,8 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
                                     indication = ripple(color = fg)
                                 ) {
                                     view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                                    selected = if (checked) selected - app.pkg else selected + app.pkg
+                                    if (!enabled) enabled = true
+                                    selected = if (checked) selected - app.key else selected + app.key
                                 }
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -273,21 +340,34 @@ fun AppsScreen(vm: SettingsViewModel, onBack: () -> Unit) {
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        app.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = fg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (app.userBadge.isNotBlank()) {
+                                        Spacer(Modifier.width(6.dp))
+                                        TonalBadge(
+                                            text = app.userBadge,
+                                            containerColor = if (checked) cs.primary.copy(alpha = 0.16f) else cs.secondaryContainer,
+                                            contentColor = if (checked) cs.primary else cs.onSecondaryContainer
+                                        )
+                                    }
+                                }
+                                val sub = if (app.userId > 0) "${app.pkg} · UID ${app.uid}" else app.pkg
                                 Text(
-                                    app.label,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = fg,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    app.pkg,
+                                    sub,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (checked) fg.copy(alpha = 0.78f) else cs.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
                                     .size(24.dp)

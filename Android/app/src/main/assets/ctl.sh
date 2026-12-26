@@ -41,6 +41,7 @@ cleanup_rules() {
     ip rule del pref "$pref" 2>/dev/null || break
   done
   while ip rule del pref 8920 2>/dev/null; do :; done
+  while ip rule del pref 8995 2>/dev/null; do :; done
   while ip rule del pref 9000 2>/dev/null; do :; done
   while ip rule del pref 9001 2>/dev/null; do :; done
   while ip rule del pref 9010 2>/dev/null; do :; done
@@ -66,13 +67,14 @@ cleanup_rules() {
   return 0
 }
 
-# Kernel-level anti-loopback shield for mihomo's own sockets (routing-mark: 16777216 = 0x1000000).
-# Ensures mihomo's outbound dials and DNS queries skip table 2022 even without SO_BINDTODEVICE,
-# allowing zero-millisecond kernel default-route following (pref 8920 -> Android Netd pref 31000/22000)
-# and preventing loopback storms / Fake-IP self-poisoning during offline or airplane mode.
+# Kernel-level anti-loopback shield for mihomo's own sockets (routing-mark: 16777216 = 0x1000000)
+# plus pref 8995 Fake-IP anti-blackhole fallback for unselected apps holding stale 198.18.0.0/16.
+# Never deletes pref 8920 while mihomo is running so transient hot-reload rebuilds of pref 9010
+# cannot open a loopback window.
 sync_self_bypass() {
   is_running || {
     while ip rule del pref 8920 2>/dev/null; do :; done
+    while ip rule del pref 8995 2>/dev/null; do :; done
     while ip -6 rule del pref 8920 2>/dev/null; do :; done
     return 0
   }
@@ -81,17 +83,62 @@ sync_self_bypass() {
     if ! printf '%s\n' "$sb_r4" | grep -q '^8920:'; then
       ip rule add pref 8920 fwmark "$SELF_MARK/$SELF_MARK" goto 9010 2>/dev/null
     fi
-  else
-    while ip rule del pref 8920 2>/dev/null; do :; done
+  fi
+  if printf '%s\n' "$sb_r4" | grep -q 'lookup 2022'; then
+    if ! printf '%s\n' "$sb_r4" | grep -q '^8995:'; then
+      ip rule add pref 8995 to 198.18.0.0/16 lookup 2022 2>/dev/null
+    fi
   fi
   sb_r6="$(ip -6 rule show 2>/dev/null)"
   if printf '%s\n' "$sb_r6" | grep -q '^9010:'; then
     if ! printf '%s\n' "$sb_r6" | grep -q '^8920:'; then
       ip -6 rule add pref 8920 fwmark "$SELF_MARK/$SELF_MARK" goto 9010 2>/dev/null
     fi
-  else
-    while ip -6 rule del pref 8920 2>/dev/null; do :; done
   fi
+  return 0
+}
+
+flush_netd_dns() {
+  if command -v ndc >/dev/null 2>&1; then
+    ndc resolver flushdefaultif >/dev/null 2>&1
+  fi
+  return 0
+}
+
+port_owner() {
+  p="$1"
+  line=""
+  if command -v ss >/dev/null 2>&1; then
+    line=$(ss -tlnp 2>/dev/null | grep -E "(:|\\.)${p}[[:space:]]" | head -n 1)
+  fi
+  if [ -z "$line" ] && command -v netstat >/dev/null 2>&1; then
+    line=$(netstat -tlnp 2>/dev/null | grep -E "(:|\\.)${p}[[:space:]]" | head -n 1)
+  fi
+  if [ -n "$line" ]; then
+    proc=$(printf '%s' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+    if [ -z "$proc" ]; then
+      proc=$(printf '%s' "$line" | sed -n 's/.*[[:space:]]\([0-9][0-9]*\/[^[:space:]]*\).*/\1/p')
+    fi
+    printf '%s' "${proc:-其他进程}"
+    return 0
+  fi
+  hex=$(printf '%04X' "$p" 2>/dev/null)
+  if [ -n "$hex" ] && grep -qiE "^[[:space:]]*[0-9]+:[[:space:]]*[0-9A-F]+:${hex}[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+    printf '其他进程'
+    return 0
+  fi
+  return 1
+}
+
+check_ports() {
+  is_running && return 0
+  for cp in 7890 9090; do
+    owner=$(port_owner "$cp")
+    if [ -n "$owner" ]; then
+      printf '%s (%s)' "$cp" "$owner"
+      return 1
+    fi
+  done
   return 0
 }
 
@@ -1164,6 +1211,13 @@ wait_tun_rules() {
 
 start() {
   if is_running; then echo "already running"; return 0; fi
+  conflict=$(check_ports)
+  if [ -n "$conflict" ]; then
+    mkdir -p $DIR/logs
+    echo "level=error msg=\"[preflight] port $conflict is already occupied by another process; aborting start\"" >> "$LOGF"
+    echo "port_conflict:$conflict"
+    return 1
+  fi
   rm -f "$PIDF"
   stop_netwatch
   cleanup_tether
@@ -1198,6 +1252,7 @@ start() {
       pin_uplink
       sync_tether
       sync_netprobe "$(default_uplink_iface)" "" ""
+      flush_netd_dns
       start_netwatch
       echo started
       return 0
@@ -1218,6 +1273,7 @@ start() {
   pin_uplink
   sync_tether
   sync_netprobe "$(default_uplink_iface)" "" ""
+  flush_netd_dns
   start_netwatch
   echo started
   return 0
@@ -1238,6 +1294,7 @@ stop() {
   cleanup_tether
   cleanup_ipv6
   cleanup_rules
+  flush_netd_dns
   echo stopped
 }
 
@@ -1246,7 +1303,9 @@ case "$1" in
   stop) stop ;;
   restart) stop; sleep 0.5; start ;;
   status) if is_running; then echo running; else echo stopped; fi ;;
-  cleanup) stop_netwatch; cleanup_tether; cleanup_ipv6; cleanup_rules; echo cleaned ;;
+  check_ports) conflict=$(check_ports); if [ -n "$conflict" ]; then echo "port_conflict:$conflict"; exit 1; else echo ok; fi ;;
+  flush_dns) flush_netd_dns; echo flushed ;;
+  cleanup) stop_netwatch; cleanup_tether; cleanup_ipv6; cleanup_rules; flush_netd_dns; echo cleaned ;;
   sync_ipv6) sync_ipv6; echo synced ;;
   sync_tether) sync_tether; echo synced ;;
   sync_self_bypass) sync_self_bypass; echo synced ;;
@@ -1266,5 +1325,5 @@ case "$1" in
     fi
     ;;
   netwatch) netwatch_loop ;;
-  *) echo "usage: $0 start|stop|restart|status|cleanup|sync_ipv6|sync_tether|sync_self_bypass|update_subs|failover|restart_netwatch" ;;
+  *) echo "usage: $0 start|stop|restart|status|check_ports|flush_dns|cleanup|sync_ipv6|sync_tether|sync_self_bypass|update_subs|failover|restart_netwatch" ;;
 esac

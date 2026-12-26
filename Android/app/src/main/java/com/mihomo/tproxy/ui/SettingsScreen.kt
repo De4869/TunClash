@@ -555,13 +555,13 @@ fun SettingsCategoryScreen(
                     if (s.perAppEnabled) {
                         ExpressiveListItem(
                             title = "管理应用",
-                            subtitle = "选择需要" + (if (s.perAppWhitelist) "走代理" else "直连") + "的应用",
+                            subtitle = "支持主空间与双开/分身应用 · 选择需要" + (if (s.perAppWhitelist) "走代理" else "直连") + "的应用",
                             position = ExpressiveItemPosition.MIDDLE,
                             onClick = onOpenApps
                         )
                         ExpressiveListItem(
                             title = "白名单模式",
-                            subtitle = if (s.perAppWhitelist) "仅选中应用进入隧道并按规则分流" else "黑名单：选中应用绕过代理",
+                            subtitle = if (s.perAppWhitelist) "仅选中应用进入隧道（自动 gVisor 栈 + 真实 IP 隔离）" else "黑名单：选中应用绕过代理（自动启用真实 IP 隔离）",
                             position = ExpressiveItemPosition.LAST,
                             trailing = {
                                 ExpressiveSwitch(
@@ -647,7 +647,7 @@ fun SettingsCategoryScreen(
                     )
                     ExpressiveListItem(
                         title = "TUN 协议栈",
-                        subtitle = s.tunStack,
+                        subtitle = if (s.perAppEnabled && s.perAppWhitelist) "${s.tunStack}（当前白名单自动切换 gvisor）" else s.tunStack,
                         leadingIcon = Icons.Rounded.Layers,
                         position = ExpressiveItemPosition.MIDDLE,
                         onClick = { dialog = "stack" }

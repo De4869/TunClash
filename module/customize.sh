@@ -1,9 +1,9 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 MOD_VER=$(sed -n 's/^version=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VER" ] && MOD_VER="v1.6.9"
+[ -z "$MOD_VER" ] && MOD_VER="v1.7.0"
 MOD_VC=$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
-[ -z "$MOD_VC" ] && MOD_VC="30"
+[ -z "$MOD_VC" ] && MOD_VC="31"
 
 ui_print "****************************************"
 ui_print "  TunClash $MOD_VER"
@@ -22,7 +22,7 @@ fi
 DIR=/data/adb/mihomo_tproxy
 # written by scripts/fetch-deps.sh, so the module never carries a stale number
 CORE_VER=$(cat "$MODPATH/core.version" 2>/dev/null | tr -d '\r')
-[ -z "$CORE_VER" ] && CORE_VER="1.19.35"
+[ -z "$CORE_VER" ] && CORE_VER="1.19.36"
 
 ver_lt() {
   # Returns 0 if semver $1 < $2 (handles optional leading 'v')

@@ -59,7 +59,7 @@ fun AddProfileDialog(vm: SubsViewModel, onDismiss: () -> Unit, initialText: Stri
         text = {
             Column {
                 Text(
-                    "支持 Clash 订阅链接、vmess / vless / trojan / ss / hysteria2 分享链接（可多行粘贴）",
+                    "支持 Clash 订阅链接、vmess / vless / trojan / ss / hysteria2 / tuic / anytls / socks5 分享链接（可多行粘贴）",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant
                 )

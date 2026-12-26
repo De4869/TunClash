@@ -88,23 +88,22 @@ object ConfigComposer {
     /** Android dnsmasq / tethering DNS daemon UID (`AID_DNS_TETHER`). */
     private const val TETHER_DNS_UID = 1052
 
-    private val DOMESTIC_DNS = listOf(
-        "https://dns.alidns.com/dns-query",
-        "https://doh.pub/dns-query",
-        "223.5.5.5"
-    )
+    /** Unused Android UID written when whitelist is enabled with zero selected apps so unselected apps stay direct. */
+    const val EMPTY_WHITELIST_UID = 99999
 
-    private val DOMESTIC_FAST_DNS = listOf(
-        "https://dns.alidns.com/dns-query",
+    /**
+     * Pure-IP DoH + pure-IP UDP dual-channel domestic DNS:
+     * - HTTPS/443 IP literals bypass 5G carrier UDP 53 drops/throttling with zero domain bootstrap
+     * - Pure-IP UDP acts as an immediate local fallback on restrictive enterprise/campus Wi-Fi
+     */
+    private val DOMESTIC_DOH_DNS = listOf(
+        "https://223.5.5.5/dns-query",
+        "https://1.12.12.12/dns-query",
         "223.5.5.5",
         "119.29.29.29"
     )
 
-    private val DIRECT_DNS = listOf(
-        "223.5.5.5",
-        "119.29.29.29",
-        "https://dns.alidns.com/dns-query"
-    )
+    private val DIRECT_DNS = DOMESTIC_DOH_DNS
 
     /**
      * Pins built-in domestic resolvers to DIRECT so `respect-rules: true` can never loop
@@ -122,17 +121,16 @@ object ConfigComposer {
     }
 
     private fun primaryDns(s: ProxySettings): List<String> = when (s.dnsPreset) {
-        "google", "cf" -> tagDomesticDns(DOMESTIC_FAST_DNS, s.ipv6, pinDirect = true)
         "custom" -> s.customDns.split(",", "\n").map { it.trim() }.filter { it.isNotBlank() }
-            .ifEmpty { tagDomesticDns(DOMESTIC_DNS, s.ipv6, pinDirect = true) }
-        else -> tagDomesticDns(DOMESTIC_DNS, s.ipv6, pinDirect = true)
+            .ifEmpty { tagDomesticDns(DOMESTIC_DOH_DNS, s.ipv6, pinDirect = true) }
+        else -> tagDomesticDns(DOMESTIC_DOH_DNS, s.ipv6, pinDirect = true)
     }.distinct()
 
     private fun fallbackDns(s: ProxySettings): List<String> = when (s.dnsPreset) {
-        "google" -> listOf("https://dns.google/dns-query")
-        "cf" -> listOf("https://cloudflare-dns.com/dns-query")
+        "google" -> listOf("https://8.8.8.8/dns-query", "https://dns.google/dns-query")
+        "cf" -> listOf("https://1.1.1.1/dns-query", "https://cloudflare-dns.com/dns-query")
         "custom" -> emptyList()
-        else -> listOf("https://dns.google/dns-query", "https://cloudflare-dns.com/dns-query")
+        else -> listOf("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query")
     }
 
     private fun header(s: ProxySettings): String {
@@ -180,7 +178,12 @@ object ConfigComposer {
         b.append("    QUIC:\n      ports: [443, 8443]\n")
         b.append("tun:\n")
         b.append("  enable: true\n")
-        b.append("  stack: ").append(s.tunStack).append("\n")
+        // On Android, sing-tun's `include-uid` rule emits `uidrange 0-<min-1> goto 9010`,
+        // bypassing UID 0 (mihomo's own system TCP stack listener) and breaking TCP handshakes
+        // under `mixed`/`system`. Force `gvisor` (full user-space TCP+UDP) in whitelist mode
+        // so selected apps and multi-user clones work reliably while unselected apps stay direct.
+        val effectiveStack = if (s.perAppEnabled && s.perAppWhitelist) "gvisor" else s.tunStack
+        b.append("  stack: ").append(effectiveStack).append("\n")
         b.append("  device: mihomo0\n")
         b.append("  ipv6: true\n")
         b.append("  auto-route: true\n")
@@ -189,41 +192,52 @@ object ConfigComposer {
         // onto IPv6-only VoLTE/IMS interfaces (rmnet_data3/4), cancelling in-flight DNS/TCP.
         b.append("  auto-detect-interface: false\n")
         b.append("  dns-hijack:\n    - any:53\n")
-        if (s.perAppEnabled && s.perAppUids.isNotEmpty()) {
-            val key = if (s.perAppWhitelist) "include-uid" else "exclude-uid"
-            // In whitelist + tether proxy mode, hotspot clients rely on Android's
-            // dnsmasq (UID 1052) so its DNS queries must also enter TUN dns-hijack.
-            val uids = if (s.perAppWhitelist && s.tetherMode == "proxy") {
-                s.perAppUids + TETHER_DNS_UID
-            } else {
-                s.perAppUids
+        if (s.perAppEnabled) {
+            if (s.perAppWhitelist) {
+                // Never fall back to all-apps routing when whitelist is enabled with zero apps;
+                // emit a non-existent sentinel UID so unselected apps stay completely direct.
+                val baseUids = if (s.perAppUids.isNotEmpty()) s.perAppUids else setOf(EMPTY_WHITELIST_UID)
+                // In whitelist + tether proxy mode, hotspot clients rely on Android's
+                // dnsmasq (UID 1052) so its DNS queries must also enter TUN dns-hijack.
+                val uids = if (s.tetherMode == "proxy") baseUids + TETHER_DNS_UID else baseUids
+                b.append("  include-uid:\n")
+                uids.sorted().forEach { b.append("    - ").append(it).append("\n") }
+            } else if (s.perAppUids.isNotEmpty()) {
+                b.append("  exclude-uid:\n")
+                s.perAppUids.sorted().forEach { b.append("    - ").append(it).append("\n") }
             }
-            b.append("  ").append(key).append(":\n")
-            uids.sorted().forEach { b.append("    - ").append(it).append("\n") }
         }
         b.append("  mtu: ").append(s.mtu).append("\n")
         b.append("dns:\n")
         b.append("  enable: true\n")
         b.append("  listen: 127.0.0.1:1053\n")
         b.append("  ipv6: ").append(s.ipv6).append("\n")
-        b.append("  enhanced-mode: fake-ip\n")
-        b.append("  fake-ip-range: 198.18.0.1/16\n")
+        // Root TUN has no per-app VpnService netId, so all apps share Android netd's DNS cache.
+        // In per-app mode, use `redir-host` (real IPs + unpolluted DoH fallback) so excluded apps
+        // never inherit 198.18.x.x Fake-IPs from shared cache; all-apps mode keeps fast `fake-ip`.
+        val enhancedMode = if (s.perAppEnabled) "redir-host" else "fake-ip"
+        b.append("  enhanced-mode: ").append(enhancedMode).append("\n")
+        if (enhancedMode == "fake-ip") {
+            b.append("  fake-ip-range: 198.18.0.1/16\n")
+        }
         b.append("  respect-rules: true\n")
-        b.append("  fake-ip-filter:\n")
-        listOf(
-            "geosite:private", "geosite:cn",
-            "*.lan", "*.local", "*.localdomain",
-            "localhost.ptlogin2.qq.com", "localhost.sec.qq.com",
-            "+.msftconnecttest.com", "+.msftncsi.com",
-            "connect.rom.miui.com", "captive.apple.com",
-            "wifi.vivo.com.cn", "connectivitycheck.platform.hicloud.com",
-            "+.heytapdl.com", "+.heytapmobile.com",
-            "time.*.com", "time.*.gov", "time.*.edu.cn", "time.*.apple.com",
-            "ntp.*.com", "+.pool.ntp.org",
-            "+.srv.nintendo.net", "+.stun.playstation.net", "xbox.*.microsoft.com",
-            "+.battlenet.com.cn", "+.wotgame.cn",
-            "+.stun.*", "+.stun.*.*", "+.stun.*.*.*"
-        ).forEach { b.append("    - ").append(Yaml.quote(it)).append("\n") }
+        if (enhancedMode == "fake-ip") {
+            b.append("  fake-ip-filter:\n")
+            listOf(
+                "geosite:private", "geosite:cn",
+                "*.lan", "*.local", "*.localdomain",
+                "localhost.ptlogin2.qq.com", "localhost.sec.qq.com",
+                "+.msftconnecttest.com", "+.msftncsi.com",
+                "connect.rom.miui.com", "captive.apple.com",
+                "wifi.vivo.com.cn", "connectivitycheck.platform.hicloud.com",
+                "+.heytapdl.com", "+.heytapmobile.com",
+                "time.*.com", "time.*.gov", "time.*.edu.cn", "time.*.apple.com",
+                "ntp.*.com", "+.pool.ntp.org",
+                "+.srv.nintendo.net", "+.stun.playstation.net", "xbox.*.microsoft.com",
+                "+.battlenet.com.cn", "+.wotgame.cn",
+                "+.stun.*", "+.stun.*.*", "+.stun.*.*.*"
+            ).forEach { b.append("    - ").append(Yaml.quote(it)).append("\n") }
+        }
         b.append("  default-nameserver:\n")
         tagDomesticDns(listOf("223.5.5.5", "119.29.29.29"), s.ipv6, pinDirect = false).forEach {
             b.append("    - ").append(Yaml.quote(it)).append("\n")
@@ -250,7 +264,7 @@ object ConfigComposer {
             b.append("      - 0.0.0.0/32\n")
             b.append("      - 127.0.0.1/32\n")
         }
-        val cnPolicyDns = tagDomesticDns(DOMESTIC_FAST_DNS, s.ipv6, pinDirect = true)
+        val cnPolicyDns = tagDomesticDns(DOMESTIC_DOH_DNS, s.ipv6, pinDirect = true)
             .joinToString(", ") { Yaml.quote(it) }
         b.append("  nameserver-policy:\n")
         b.append("    \"geosite:cn,private\": [").append(cnPolicyDns).append("]\n")
@@ -504,23 +518,23 @@ object ConfigComposer {
         // url-test
         b.append("  - name: ").append(q(AUTO)).append("\n    type: url-test\n")
         b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    tolerance: 50\n")
-        b.append("    lazy: false\n    proxies:\n")
+        b.append("    lazy: true\n    proxies:\n")
         list(names)
         // fallback
         b.append("  - name: ").append(q(FALLBACK)).append("\n    type: fallback\n")
-        b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    lazy: false\n")
+        b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    lazy: true\n")
         b.append("    proxies:\n")
         list(names)
         // load balance
         b.append("  - name: ").append(q(BALANCE)).append("\n    type: load-balance\n")
-        b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    strategy: consistent-hashing\n")
+        b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    strategy: consistent-hashing\n    lazy: true\n")
         b.append("    proxies:\n")
         list(names)
         // region groups
         regions.forEach { (label, members) ->
             b.append("  - name: ").append(q(label)).append("\n    type: url-test\n")
             b.append("    url: https://www.gstatic.com/generate_204\n    interval: 120\n    timeout: 2000\n    max-failed-times: 3\n    tolerance: 50\n")
-            b.append("    lazy: false\n    proxies:\n")
+            b.append("    lazy: true\n    proxies:\n")
             list(members)
         }
         // Business groups: select groups switch instantly; their members use the
@@ -610,6 +624,15 @@ object ConfigComposer {
 
     fun defaultConfig(s: ProxySettings): String = buildConfig(emptyList(), s)
 
+    /** Prevents 100+ node third-party subscriptions from blasting concurrent DNS/TLS probes on reload. */
+    private fun tameEagerProbes(yaml: String): String {
+        val noEager = yaml.replace(Regex("""\blazy:\s*false\b"""), "lazy: true")
+        return noEager.replace(Regex("""health-check:\s*\{([^{}]*)\}""")) { m ->
+            val body = m.groupValues[1]
+            if (body.contains("lazy:")) m.value else "health-check: {${body.trimEnd()}, lazy: true }"
+        }
+    }
+
     /** One profile -> runnable config. Imported configs keep their own rules. */
     fun compose(raw: String, s: ProxySettings): String {
         val text = ShareLinks.expand(raw.removePrefix("\uFEFF")).removePrefix("\uFEFF")
@@ -619,7 +642,7 @@ object ConfigComposer {
         if (!Yaml.hasProxies(text) && nodes.isEmpty()) {
             // Provider-only configs still need the same managed rule pipeline. Keeping
             // the original nodes/providers does not make custom, IPv6, or ad rules optional.
-            var stripped = withProviders(Yaml.stripManaged(text).trim(), s)
+            var stripped = tameEagerProbes(withProviders(Yaml.stripManaged(text).trim(), s))
             val target = mainTarget(stripped)
             val knownGroups = groupNamesIn(stripped)
             val playCdn = if (target != null) playCdnRules(target) else emptyList()
@@ -636,7 +659,7 @@ object ConfigComposer {
             // no strategy groups: rebuild from parsed nodes so names stay consistent
             return buildConfig(nodes, s)
         }
-        var stripped = withProviders(Yaml.stripManaged(text).trim(), s)
+        var stripped = tameEagerProbes(withProviders(Yaml.stripManaged(text).trim(), s))
         val smart = mutableListOf<String>()
         val target = mainTarget(stripped)
         val knownGroups = groupNamesIn(stripped) + nodes.map { it.name }

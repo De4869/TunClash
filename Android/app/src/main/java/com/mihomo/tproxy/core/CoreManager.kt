@@ -29,7 +29,7 @@ class CoreManager(private val ctx: Context) {
         const val VERSION_PREV = "$DIR/.version.prev"
 
         /** Last resort only: the real number is read from the binary or assets/core.version. */
-        const val BUNDLED_FALLBACK = "1.19.32"
+        const val BUNDLED_FALLBACK = "1.19.36"
 
         const val BOOT_SCRIPT = "/data/adb/service.d/99-mihomo-tproxy.sh"
 
@@ -419,8 +419,27 @@ class CoreManager(private val ctx: Context) {
     /** Re-applies the TUN-scoped IPv6 ip6tables rule after a live config hot reload. */
     fun syncIpv6(): Boolean = RootShell.exec("sh $CTL sync_ipv6", 12).ok
 
-    /** Ensures the kernel-level pref 8920 self-bypass rule (routing-mark 0x1000000) is installed. */
+    /** Ensures the kernel-level pref 8920 self-bypass & pref 8995 Fake-IP fallback rules are installed. */
     fun syncSelfBypass(): Boolean = RootShell.exec("sh $CTL sync_self_bypass", 10).ok
+
+    /** Flushes Android netd's shared DNS cache so unselected/re-routed apps drop stale Fake-IP entries. */
+    fun flushNetdDns(): Boolean = RootShell.exec("sh $CTL flush_dns", 8).ok
+
+    /** Returns `7890 (proc)` / `9090 (proc)` if another process occupies our ports while core is stopped. */
+    fun checkPortConflict(): String? {
+        val r = RootShell.exec("sh $CTL check_ports", 8)
+        val line = r.out.lineSequence().firstOrNull { it.startsWith("port_conflict:") } ?: return null
+        return line.removePrefix("port_conflict:").trim().takeIf { it.isNotBlank() }
+    }
+
+    /** Verifies mihomo0 and policy routing table 2022 are intact after a hot reload. */
+    fun isTunHealthy(): Boolean {
+        val r = RootShell.exec(
+            "ip link show mihomo0 >/dev/null 2>&1 && ip -4 rule show 2>/dev/null | grep -q 'lookup 2022' && echo ok",
+            8
+        )
+        return r.ok && r.out.contains("ok")
+    }
 
     /**
      * Returns true when Mihomo's routing-mark (16777216) plus kernel pref 8920 bypass and
