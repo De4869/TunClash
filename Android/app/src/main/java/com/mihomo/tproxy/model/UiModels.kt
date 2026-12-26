@@ -256,6 +256,18 @@ internal fun resolvePauseState(
 }
 
 /**
+ * A running → stopped transition only counts as a crash when neither the App nor the
+ * root-side `ctl.sh` asked for the stop. External stops (WebUI, terminal, module scripts)
+ * leave a clean-stop marker so they are never misreported as "内核异常退出".
+ */
+internal fun isUnexpectedCoreExit(
+    wasRunning: Boolean,
+    running: Boolean,
+    expectingStop: Boolean,
+    cleanStop: Boolean
+): Boolean = wasRunning && !running && !expectingStop && !cleanStop
+
+/**
  * Formats a clean, user-friendly Chinese handoff banner without raw Linux interface names.
  */
 internal fun formatNetworkSwitchBanner(transportLabel: String, elapsedMs: Long): String {

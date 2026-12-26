@@ -34,6 +34,7 @@ import com.mihomo.tproxy.model.TrafficSample
 import com.mihomo.tproxy.model.TrafficUiState
 import com.mihomo.tproxy.model.UpdateUiState
 import com.mihomo.tproxy.model.formatNetworkSwitchBanner
+import com.mihomo.tproxy.model.isUnexpectedCoreExit
 import com.mihomo.tproxy.model.parseConnectionsSnapshot
 import com.mihomo.tproxy.model.resolvePauseState
 import kotlinx.coroutines.CoroutineScope
@@ -526,6 +527,8 @@ class CoreRepository(
         val transportLabel = effectiveSnapshot.transportLabel
         val interfaceName = effectiveSnapshot.interfaceName
         if (!_coreState.value.coreRunning && api.version() == null) return
+        // The core is running here, so any leftover crash alert is stale.
+        HandoffNotifier.clearStoppedAlert(app)
         val lastHandled = core.readLastUplink()
         val uplinkToken = if (NetworkRecovery.isPhysicalUplink(interfaceName) && effectiveSnapshot.ipv4.isNotBlank()) {
             "$interfaceName|${effectiveSnapshot.ipv4}"
@@ -590,6 +593,8 @@ class CoreRepository(
     }
 
     private fun deliverTransientAlert(msg: String) {
+        // Only called after the core recovered / is healthy: drop any old stopped alert.
+        HandoffNotifier.clearStoppedAlert(app)
         if (isForeground) {
             _coreState.update { it.copy(lastNetworkEvent = msg) }
             networkBannerJob?.cancel()
@@ -803,16 +808,27 @@ class CoreRepository(
             settingsRepo.setPaused(paused)
         }
         val wasRunning = _coreState.value.coreRunning
-        if (wasRunning && !running && !expectingStop) {
-            // The TUN device disappears with the process, but its policy rules do not.
-            // Left alone they blackhole every packet, so restore direct networking.
-            core.cleanupStaleRouting()
-            emitMessage("内核异常退出，已恢复直连")
-            val crashMsg = "内核异常退出 · 已恢复直连，可重新开启代理"
-            if (!isForeground && settingsRepo.settings.value.overlayNetworkSwitch) {
-                HandoffOverlay.show(app, crashMsg, critical = true)
+        if (running) {
+            // A live core invalidates any stale "core stopped" alert: promoted ongoing
+            // notifications never expire on their own and would otherwise stay on the
+            // system island as "代理已停" while the proxy is actually connected.
+            HandoffNotifier.clearStoppedAlert(app)
+        } else if (wasRunning && !expectingStop) {
+            // ctl.sh stop from the WebUI / root shell is deliberate, not a crash.
+            val cleanStop = core.consumeCleanStopMarker()
+            if (cleanStop) {
+                HandoffNotifier.clearStoppedAlert(app)
+            } else if (isUnexpectedCoreExit(wasRunning, running, expectingStop, cleanStop)) {
+                // The TUN device disappears with the process, but its policy rules do not.
+                // Left alone they blackhole every packet, so restore direct networking.
+                core.cleanupStaleRouting()
+                emitMessage("内核异常退出，已恢复直连")
+                val crashMsg = "内核异常退出 · 已恢复直连，可重新开启代理"
+                if (!isForeground && settingsRepo.settings.value.overlayNetworkSwitch) {
+                    HandoffOverlay.show(app, crashMsg, critical = true)
+                }
+                HandoffNotifier.show(app, crashMsg, critical = true)
             }
-            HandoffNotifier.show(app, crashMsg, critical = true)
         }
         val startedAt = when {
             !running -> 0L
@@ -1200,6 +1216,7 @@ class CoreRepository(
                     core.clearPauseFlag()
                     persistTrafficNow()
                     core.stop()
+                    HandoffNotifier.clearStoppedAlert(app)
                     _trafficState.update { it.copy(upSpeed = 0L, downSpeed = 0L) }
                     _connectionsState.value = ConnectionsUiState()
                     _outboundIpState.value = OutboundIpState()

@@ -15,7 +15,14 @@ class HandoffNotifyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val appCtx = context.applicationContext
         val action = intent.getStringExtra(EXTRA_ACTION)?.trim().orEmpty()
+        if (action == ACTION_STARTED) {
+            // ctl.sh start / restart succeeded: a running core must never leave a stale
+            // "代理已停" island chip behind, even when the App was not polling.
+            HandoffNotifier.clearStoppedAlert(appCtx)
+            return
+        }
         if (action == ACTION_FAILOVER) {
+            HandoffNotifier.clearStoppedAlert(appCtx)
             val pending = goAsync()
             val finished = AtomicBoolean(false)
             val finishOnce = {
@@ -42,6 +49,9 @@ class HandoffNotifyReceiver : BroadcastReceiver() {
         val settings = runCatching { appCtx.appContainer.settingsRepo.settings.value }.getOrNull()
         val enabled = (settings?.notifyNetworkSwitch ?: true) || (settings?.overlayNetworkSwitch ?: false)
 
+        // A normal handoff notification is only sent after the core recovered and is running,
+        // so any leftover crash alert from an earlier incident is stale now.
+        if (!critical) HandoffNotifier.clearStoppedAlert(appCtx)
         if (!critical && !enabled) return
 
         // Tier 1: Android 16+ native Live Updates (HyperIsland / ColorOS Fluid Cloud / One UI / Pixel).
@@ -82,5 +92,6 @@ class HandoffNotifyReceiver : BroadcastReceiver() {
         const val EXTRA_CRITICAL = "critical"
         const val EXTRA_ACTION = "action"
         const val ACTION_FAILOVER = "failover"
+        const val ACTION_STARTED = "started"
     }
 }

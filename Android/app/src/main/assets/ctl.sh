@@ -13,6 +13,7 @@ WATCH_PIDF=$DIR/run/netwatch.pid
 MON_PIDF=$DIR/run/ipmon.pid
 MON_FIFO=$DIR/run/ipmon.fifo
 LAST_UPLINK_FILE=$DIR/run/last_uplink
+CLEAN_STOP_FILE=$DIR/run/clean_stop
 START_CFG=$DIR/data/.start.yaml
 RELOAD_CFG=$DIR/data/.reload.yaml
 TETHER_MODE_FILE=$DIR/tether_mode
@@ -1277,8 +1278,17 @@ wait_tun_rules() {
   return 1
 }
 
+notify_app_started() {
+  # Ask the companion App to drop any lingering "core stopped" island chip now that a
+  # core is running again. Needed when starting from the WebUI / shell with the App idle.
+  if pm path com.mihomo.tproxy >/dev/null 2>&1; then
+    am broadcast --user 0 -n com.mihomo.tproxy/.HandoffNotifyReceiver -f 0x01000000 \
+      --es action started >/dev/null 2>&1 &
+  fi
+}
+
 start() {
-  if is_running; then echo "already running"; return 0; fi
+  if is_running; then rm -f "$CLEAN_STOP_FILE"; echo "already running"; return 0; fi
   conflict=$(check_ports)
   if [ -n "$conflict" ]; then
     mkdir -p $DIR/logs
@@ -1322,6 +1332,8 @@ start() {
       sync_netprobe "$(default_uplink_iface)" "" ""
       flush_netd_dns
       start_netwatch
+      rm -f "$CLEAN_STOP_FILE"
+      notify_app_started
       echo started
       return 0
     fi
@@ -1343,11 +1355,17 @@ start() {
   sync_netprobe "$(default_uplink_iface)" "" ""
   flush_netd_dns
   start_netwatch
+  rm -f "$CLEAN_STOP_FILE"
+  notify_app_started
   echo started
   return 0
 }
 
 stop() {
+  # Record the deliberate stop before tearing down, so the App does not misreport a
+  # WebUI / terminal / module-script stop as a kernel crash.
+  mkdir -p "$DIR/run" 2>/dev/null
+  : > "$CLEAN_STOP_FILE" 2>/dev/null
   stop_netwatch
   if [ -f "$PIDF" ]; then
     P=$(cat "$PIDF" 2>/dev/null)

@@ -37,6 +37,18 @@ object HandoffNotifier {
         return runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false)
     }
 
+    /**
+     * Removes the persistent "core stopped" alert (and its system-island chip). A promoted
+     * ongoing notification does not expire on its own, so it must be explicitly cancelled
+     * as soon as the core is running again or a deliberate stop is detected.
+     */
+    fun clearStoppedAlert(ctx: Context) {
+        runCatching {
+            (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.cancel(CRITICAL_NOTIF_ID)
+        }
+    }
+
     internal fun shortChipText(message: String, critical: Boolean): String = when {
         critical -> "代理已停"
         message.contains("Wi-Fi", ignoreCase = true) -> "已切 Wi-Fi"
@@ -104,6 +116,9 @@ object HandoffNotifier {
         val notif = builder.build()
 
         return runCatching {
+            // A crash alert supersedes the transient handoff chip; the reverse direction is
+            // handled by the callers that know the core is actually running again.
+            if (critical) nm.cancel(NOTIF_ID)
             nm.notify(if (critical) CRITICAL_NOTIF_ID else NOTIF_ID, notif)
             true
         }.getOrDefault(false)

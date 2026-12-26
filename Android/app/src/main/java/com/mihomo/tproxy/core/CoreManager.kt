@@ -567,6 +567,18 @@ class CoreManager(private val ctx: Context) {
         }
     }
 
+    /**
+     * `ctl.sh stop` (WebUI, terminal, module scripts) records a clean-stop marker so the App
+     * can tell a deliberate stop from a crash. Read-once: a later real crash must still alert.
+     */
+    fun consumeCleanStopMarker(): Boolean {
+        val r = RootShell.exec(
+            "if [ -f $DIR/run/clean_stop ]; then rm -f $DIR/run/clean_stop; echo yes; fi",
+            8
+        )
+        return r.out.contains("yes")
+    }
+
     /** Re-applies the TUN-scoped IPv6 ip6tables rule after a live config hot reload. */
     fun syncIpv6(): Boolean = RootShell.exec("sh $CTL sync_ipv6", 12).ok
 
