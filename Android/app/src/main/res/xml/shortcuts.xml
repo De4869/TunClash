@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_toggle"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_proxy"
+        android:shortcutShortLabel="@string/shortcut_toggle_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_long">
+        <intent
+            android:action="com.mihomo.tproxy.shortcut.TOGGLE"
+            android:targetPackage="com.mihomo.tproxy"
+            android:targetClass="com.mihomo.tproxy.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_nodes"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_nodes"
+        android:shortcutShortLabel="@string/shortcut_nodes_short"
+        android:shortcutLongLabel="@string/shortcut_nodes_long">
+        <intent
+            android:action="com.mihomo.tproxy.shortcut.NODES"
+            android:targetPackage="com.mihomo.tproxy"
+            android:targetClass="com.mihomo.tproxy.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_speedtest"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_speedtest"
+        android:shortcutShortLabel="@string/shortcut_speedtest_short"
+        android:shortcutLongLabel="@string/shortcut_speedtest_long">
+        <intent
+            android:action="com.mihomo.tproxy.shortcut.SPEEDTEST"
+            android:targetPackage="com.mihomo.tproxy"
+            android:targetClass="com.mihomo.tproxy.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_pin_widget"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_widget"
+        android:shortcutShortLabel="@string/shortcut_widget_short"
+        android:shortcutLongLabel="@string/shortcut_widget_long">
+        <intent
+            android:action="com.mihomo.tproxy.shortcut.PIN_WIDGET"
+            android:targetPackage="com.mihomo.tproxy"
+            android:targetClass="com.mihomo.tproxy.MainActivity" />
+    </shortcut>
+</shortcuts>

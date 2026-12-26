@@ -1772,11 +1772,9 @@ case "$1" in
   failover) standalone_failover; echo done ;;
   restart_netwatch)
     if is_running; then
+      # Keep this path lightweight for upgrade/cold-start sync. Full rule and
+      # iptables sync stays in start/restart so this never blocks on xtables.
       sync_self_bypass
-      sync_ipv6
-      pin_uplink
-      sync_tether
-      sync_netprobe "$(default_uplink_iface)" "" ""
       start_netwatch
       echo restarted
     else

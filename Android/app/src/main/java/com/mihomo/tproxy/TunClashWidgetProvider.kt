@@ -40,60 +40,10 @@ class TunClashWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        val appCtx = context.applicationContext
-        when (intent.action) {
-            ACTION_TOGGLE -> {
-                val pending = goAsync()
-                runBounded(pending) { done ->
-                    appCtx.appContainer.coreRepo.toggleProxy {
-                        scope.launch {
-                            try {
-                                refreshAllWidgets(appCtx)
-                            } finally {
-                                done()
-                            }
-                        }
-                    }
-                }
-            }
-            ACTION_SPEEDTEST -> {
-                val pending = goAsync()
-                runBounded(pending) { done ->
-                    scope.launch {
-                        try {
-                            appCtx.appContainer.coreRepo.speedTestAll()
-                            refreshAllWidgets(appCtx)
-                        } finally {
-                            done()
-                        }
-                    }
-                }
-            }
-            ACTION_REFRESH -> {
-                val pending = goAsync()
-                runBounded(pending) { done ->
-                    scope.launch {
-                        try {
-                            refreshAllWidgets(appCtx)
-                        } finally {
-                            done()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     companion object {
-        const val ACTION_TOGGLE = "com.mihomo.tproxy.widget.ACTION_TOGGLE"
-        const val ACTION_SPEEDTEST = "com.mihomo.tproxy.widget.ACTION_SPEEDTEST"
-        const val ACTION_REFRESH = "com.mihomo.tproxy.widget.ACTION_REFRESH"
-
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        private fun runBounded(pending: PendingResult, block: (done: () -> Unit) -> Unit) {
+        internal fun runBounded(pending: PendingResult, block: (done: () -> Unit) -> Unit) {
             val finished = AtomicBoolean(false)
             val mainHandler = Handler(Looper.getMainLooper())
             val timeout = Runnable {
@@ -117,7 +67,7 @@ class TunClashWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun refreshAllWidgets(appCtx: Context) {
+        internal fun refreshAllWidgets(appCtx: Context) {
             val mgr = AppWidgetManager.getInstance(appCtx)
             val ids = mgr.getAppWidgetIds(ComponentName(appCtx, TunClashWidgetProvider::class.java))
             if (ids.isNotEmpty()) {
@@ -185,13 +135,13 @@ class TunClashWidgetProvider : AppWidgetProvider() {
             val toggleIntent = PendingIntent.getBroadcast(
                 appCtx,
                 1002,
-                Intent(appCtx, TunClashWidgetProvider::class.java).setAction(ACTION_TOGGLE),
+                Intent(appCtx, WidgetActionReceiver::class.java).setAction(WidgetActionReceiver.ACTION_TOGGLE),
                 flags
             )
             val speedIntent = PendingIntent.getBroadcast(
                 appCtx,
                 1003,
-                Intent(appCtx, TunClashWidgetProvider::class.java).setAction(ACTION_SPEEDTEST),
+                Intent(appCtx, WidgetActionReceiver::class.java).setAction(WidgetActionReceiver.ACTION_SPEEDTEST),
                 flags
             )
 

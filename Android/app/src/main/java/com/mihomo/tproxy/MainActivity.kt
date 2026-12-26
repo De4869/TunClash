@@ -136,12 +136,31 @@ object Routes {
 class MainActivity : ComponentActivity() {
     private val pendingProfileUrl = mutableStateOf("")
     private val pendingProfileName = mutableStateOf("")
+    private val pendingScreen = mutableStateOf("")
+    private val pendingShortcut = mutableStateOf<AppShortcutEvent?>(null)
+    private var shortcutSeq = 0L
+
+    private fun consumeIntent(intent: android.content.Intent?, allowShortcut: Boolean) {
+        pendingProfileUrl.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL).orEmpty()
+        pendingProfileName.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME).orEmpty()
+        val screenExtra = intent?.getStringExtra("screen").orEmpty()
+        if (!allowShortcut) {
+            pendingScreen.value = screenExtra
+            return
+        }
+        val kind = AppShortcuts.parseAction(intent?.action)
+        when (kind) {
+            AppShortcuts.Kind.NODES -> pendingScreen.value = "nodes"
+            AppShortcuts.Kind.TOGGLE, AppShortcuts.Kind.SPEEDTEST, AppShortcuts.Kind.PIN_WIDGET ->
+                pendingShortcut.value = AppShortcutEvent(++shortcutSeq, kind)
+            null -> if (screenExtra.isNotEmpty()) pendingScreen.value = screenExtra
+        }
+    }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingProfileUrl.value = intent.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL).orEmpty()
-        pendingProfileName.value = intent.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME).orEmpty()
+        consumeIntent(intent, allowShortcut = true)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,12 +170,16 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         val factory = AppViewModelFactory(appContainer)
-        pendingProfileUrl.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_URL).orEmpty()
-        pendingProfileName.value = intent?.getStringExtra(AutomationContract.EXTRA_PENDING_PROFILE_NAME).orEmpty()
+        consumeIntent(intent, allowShortcut = savedInstanceState == null)
         setContent {
             AppRoot(
                 factory = factory,
-                initialScreen = intent?.getStringExtra("screen") ?: "",
+                pendingScreen = pendingScreen,
+                onPendingScreenConsumed = { pendingScreen.value = "" },
+                pendingShortcut = pendingShortcut,
+                onPendingShortcutConsumed = { seq ->
+                    if (pendingShortcut.value?.seq == seq) pendingShortcut.value = null
+                },
                 pendingProfileUrl = pendingProfileUrl,
                 pendingProfileName = pendingProfileName,
                 onPendingProfileConsumed = {
@@ -171,7 +194,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot(
     factory: AppViewModelFactory,
-    initialScreen: String = "",
+    pendingScreen: androidx.compose.runtime.State<String> = mutableStateOf(""),
+    onPendingScreenConsumed: () -> Unit = {},
+    pendingShortcut: androidx.compose.runtime.State<AppShortcutEvent?> = mutableStateOf(null),
+    onPendingShortcutConsumed: (Long) -> Unit = {},
     pendingProfileUrl: androidx.compose.runtime.State<String> = mutableStateOf(""),
     pendingProfileName: androidx.compose.runtime.State<String> = mutableStateOf(""),
     onPendingProfileConsumed: () -> Unit = {}
@@ -252,8 +278,10 @@ fun AppRoot(
             }
         }
 
-        LaunchedEffect(initialScreen) {
-            when (initialScreen) {
+        LaunchedEffect(pendingScreen.value) {
+            val target = pendingScreen.value
+            if (target.isEmpty()) return@LaunchedEffect
+            when (target) {
                 "test" -> navController.navigate(Routes.TEST)
                 "nodes" -> switchTab(Routes.NODES)
                 "subs" -> switchTab(Routes.SUBS)
@@ -263,6 +291,43 @@ fun AppRoot(
                 "connections" -> navController.navigate(Routes.CONNECTIONS)
                 "diagnostics" -> navController.navigate(Routes.DIAGNOSTICS)
                 "rules" -> navController.navigate(Routes.RULES)
+            }
+            onPendingScreenConsumed()
+        }
+
+        LaunchedEffect(pendingShortcut.value?.seq, coreState.ready) {
+            val event = pendingShortcut.value ?: return@LaunchedEffect
+            when (event.kind) {
+                AppShortcuts.Kind.PIN_WIDGET -> {
+                    val requested = AppShortcuts.requestPinWidget(ctx)
+                    if (!requested) {
+                        toastMessage = "当前桌面不支持一键添加，请长按桌面空白处 → 添加小部件 → TunClash"
+                        toastToken++
+                    }
+                    onPendingShortcutConsumed(event.seq)
+                }
+                AppShortcuts.Kind.TOGGLE -> {
+                    if (!coreState.ready) return@LaunchedEffect
+                    if (coreState.rootOk) {
+                        homeVm.toggleProxy()
+                    } else {
+                        toastMessage = "请先在 TunClash 中授予 Root 权限"
+                        toastToken++
+                    }
+                    onPendingShortcutConsumed(event.seq)
+                }
+                AppShortcuts.Kind.SPEEDTEST -> {
+                    if (!coreState.ready) return@LaunchedEffect
+                    if (coreState.rootOk) {
+                        homeVm.speedTestAll()
+                    } else {
+                        toastMessage = "请先在 TunClash 中授予 Root 权限"
+                        toastToken++
+                    }
+                    onPendingShortcutConsumed(event.seq)
+                }
+                AppShortcuts.Kind.NODES ->
+                    onPendingShortcutConsumed(event.seq)
             }
         }
 

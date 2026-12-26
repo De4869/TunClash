@@ -3,16 +3,23 @@ package com.mihomo.tproxy.core
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.security.MessageDigest
 
 /** Checks GitHub releases for a newer mihomo core and downloads it. */
 object CoreUpdater {
 
-    data class Release(val version: String, val url: String, val size: Long)
+    data class Release(
+        val version: String,
+        val url: String,
+        val size: Long,
+        val sha256: String = ""
+    )
 
     private val GEO_URLS = mapOf(
         "geoip.metadb" to listOf(
@@ -130,7 +137,13 @@ object CoreUpdater {
                 val a = assets.optJSONObject(i) ?: continue
                 val name = a.optString("name")
                 if (name.startsWith("mihomo-android-arm64-v8-") && name.endsWith(".gz")) {
-                    return Release(tag, a.optString("browser_download_url"), a.optLong("size", 0))
+                    val digest = a.optString("digest", "")
+                        .substringAfter("sha256:", "")
+                        .trim()
+                        .lowercase()
+                        .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+                        .orEmpty()
+                    return Release(tag, a.optString("browser_download_url"), a.optLong("size", 0), digest)
                 }
             }
         }
@@ -143,10 +156,18 @@ object CoreUpdater {
         useProxy: Boolean,
         expectedSize: Long = 0L,
         proxyPort: Int = 7890,
+        expectedSha256: String = "",
         onProgress: (Int) -> Unit
     ): ByteArray? {
         val out = ByteArrayOutputStream()
-        val ok = downloadInto(url, useProxy, expectedSize, proxyPort, onProgress) {
+        val ok = downloadInto(
+            url = url,
+            useProxy = useProxy,
+            expectedSize = expectedSize,
+            proxyPort = proxyPort,
+            expectedSha256 = expectedSha256,
+            onProgress = onProgress
+        ) {
             out.reset()
             out
         }
@@ -160,10 +181,18 @@ object CoreUpdater {
         useProxy: Boolean,
         expectedSize: Long = 0L,
         proxyPort: Int = 7890,
+        expectedSha256: String = "",
         onProgress: (Int) -> Unit
     ): Boolean {
         dest.parentFile?.mkdirs()
-        val ok = downloadInto(url, useProxy, expectedSize, proxyPort, onProgress) {
+        val ok = downloadInto(
+            url = url,
+            useProxy = useProxy,
+            expectedSize = expectedSize,
+            proxyPort = proxyPort,
+            expectedSha256 = expectedSha256,
+            onProgress = onProgress
+        ) {
             dest.delete()
             dest.outputStream()
         }
@@ -238,9 +267,11 @@ object CoreUpdater {
         useProxy: Boolean,
         expectedSize: Long,
         proxyPort: Int = 7890,
+        expectedSha256: String = "",
         onProgress: (Int) -> Unit,
         openTarget: () -> OutputStream
     ): Boolean {
+        val wantedSha = expectedSha256.trim().lowercase()
         val candidates = listOf(url, "https://gh-proxy.com/" + url)
         for (candidate in candidates) {
             val ok = runCatching {
@@ -252,6 +283,7 @@ object CoreUpdater {
                     if (total == 0L || (expectedSize > 0L && total >= 0L && total != expectedSize)) {
                         return@runCatching false
                     }
+                    val digest = if (wantedSha.isNotEmpty()) MessageDigest.getInstance("SHA-256") else null
                     openTarget().use { out ->
                         c.inputStream.use { input ->
                             val buf = ByteArray(64 * 1024)
@@ -263,16 +295,21 @@ object CoreUpdater {
                                 sum += read
                                 if ((total > 0L && sum > total) ||
                                     (expectedSize > 0L && sum > expectedSize)) {
-                                    throw java.io.IOException("响应字节数超过声明大小")
+                                    throw IOException("响应字节数超过声明大小")
                                 }
                                 out.write(buf, 0, read)
+                                digest?.update(buf, 0, read)
                                 if (total > 0L) onProgress((sum * 100 / total).toInt().coerceIn(0, 100))
                             }
                             if (sum <= 0L || (total > 0L && sum != total) ||
                                 (expectedSize > 0L && sum != expectedSize)) {
-                                throw java.io.IOException("下载不完整")
+                                throw IOException("下载不完整")
                             }
                         }
+                    }
+                    if (digest != null) {
+                        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (actual != wantedSha) throw IOException("SHA-256 校验失败")
                     }
                     true
                 } finally { c.disconnect() }

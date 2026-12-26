@@ -2,6 +2,10 @@ package com.mihomo.tproxy
 
 import com.mihomo.tproxy.core.MihomoApi
 import com.mihomo.tproxy.core.NetworkRecovery
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -14,7 +18,9 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MihomoApiTest {
@@ -182,5 +188,56 @@ class MihomoApiTest {
         )
         assertFalse(afterDrop.alreadyHandled)
         assertTrue(afterDrop.closedConnections)
+    }
+
+    @Test
+    fun streamCancellationDisconnectsBlockedReadPromptly() = runBlocking {
+        val streamServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val sent = CountDownLatch(1)
+        val clientClosed = CountDownLatch(1)
+        val worker = Thread {
+            runCatching {
+                streamServer.accept().use { s ->
+                    val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                    while (true) {
+                        val h = reader.readLine() ?: break
+                        if (h.isEmpty()) break
+                    }
+                    val out = s.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    out.write("{\"payload\":\"line-1\"}\n".toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    sent.countDown()
+                    // Keep the stream open without sending more lines until the client cancels.
+                    runCatching { while (s.getInputStream().read() >= 0) { /* wait */ } }
+                    clientClosed.countDown()
+                }
+            }.onFailure { clientClosed.countDown() }
+        }.apply { isDaemon = true; start() }
+
+        val lines = CopyOnWriteArrayList<String>()
+        val streamApi = MihomoApi(secret = "unit-secret", port = streamServer.localPort)
+        val job = launch(Dispatchers.IO) {
+            streamApi.stream("/logs") { line ->
+                lines += line
+                true
+            }
+        }
+        try {
+            assertTrue("server did not send first line", sent.await(3, TimeUnit.SECONDS))
+            val waitStart = System.currentTimeMillis()
+            while (lines.isEmpty() && System.currentTimeMillis() - waitStart < 2000) delay(20)
+            assertEquals(listOf("{\"payload\":\"line-1\"}"), lines.toList())
+
+            val cancelStart = System.currentTimeMillis()
+            job.cancelAndJoin()
+            val elapsed = System.currentTimeMillis() - cancelStart
+            assertTrue("cancel took ${elapsed}ms", elapsed < 1500)
+            assertTrue("server should see client disconnect after cancel", clientClosed.await(2, TimeUnit.SECONDS))
+        } finally {
+            job.cancelAndJoin()
+            runCatching { streamServer.close() }
+            worker.join(1000)
+        }
     }
 }

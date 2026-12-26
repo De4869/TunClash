@@ -355,6 +355,9 @@ object NetworkRecovery {
     }
 }
 
+internal fun isStaleNetworkLost(currentHandle: Long, lostHandle: Long): Boolean =
+    currentHandle != -1L && currentHandle != lostHandle
+
 /**
  * Listens for Android default-network changes (Wi-Fi <-> Cellular, SSID/subnet changes)
  * and invokes [onNetworkSwitched] after debouncing.
@@ -370,6 +373,8 @@ class NetworkMonitor @Suppress("MissingPermission") constructor(
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val debouncer = NetworkSwitchDebouncer(scope, debounceMs, onNetworkSwitched)
     private var registered = false
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
 
     private val callback: ConnectivityManager.NetworkCallback = createCallback()
 
@@ -382,7 +387,7 @@ class NetworkMonitor @Suppress("MissingPermission") constructor(
                     emit(network, caps, cm?.getLinkProperties(network))
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
                     emit(network, cm?.getNetworkCapabilities(network), linkProperties)
-                override fun onLost(network: Network) = debouncer.onNetworkLost()
+                override fun onLost(network: Network) = handleLost(network)
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
@@ -391,7 +396,7 @@ class NetworkMonitor @Suppress("MissingPermission") constructor(
                     emit(network, caps, cm?.getLinkProperties(network))
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
                     emit(network, cm?.getNetworkCapabilities(network), linkProperties)
-                override fun onLost(network: Network) = debouncer.onNetworkLost()
+                override fun onLost(network: Network) = handleLost(network)
             }
         }
     }
@@ -400,7 +405,15 @@ class NetworkMonitor @Suppress("MissingPermission") constructor(
         emit(network, cm?.getNetworkCapabilities(network), cm?.getLinkProperties(network))
     }
 
+    private fun handleLost(network: Network) {
+        val lostHandle = network.networkHandle
+        if (isStaleNetworkLost(lastNetworkHandle, lostHandle)) return
+        if (lastNetworkHandle == lostHandle) lastNetworkHandle = -1L
+        debouncer.onNetworkLost()
+    }
+
     private fun emit(network: Network, caps: NetworkCapabilities?, lp: LinkProperties?) {
+        lastNetworkHandle = network.networkHandle
         val label = transportLabel(caps)
         val iface = lp?.interfaceName.orEmpty()
         val ipv4 = primaryIpv4(lp)

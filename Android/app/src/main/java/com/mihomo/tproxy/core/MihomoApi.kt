@@ -1,10 +1,15 @@
 package com.mihomo.tproxy.core
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.coroutines.coroutineContext
 
 /**
  * Mihomo external-controller client. Everything runs on loopback, so no auth
@@ -201,20 +206,31 @@ class MihomoApi(var secret: String = "mihomo-tproxy", var port: Int = 9090) {
     fun softReloadConfig(path: String): Boolean =
         request("PUT", "/configs?force=false", "{\"path\":\"" + esc(path) + "\"}", 10000)
 
-    /** Streams newline delimited JSON from /traffic, /logs or /connections. */
-    fun stream(path: String, onLine: (String) -> Boolean) {
+    /** Streams newline-delimited JSON from /traffic, /logs or /connections until cancelled. */
+    @OptIn(InternalCoroutinesApi::class)
+    suspend fun stream(path: String, onLine: (String) -> Boolean) = withContext(Dispatchers.IO) {
         val c = open(path, "GET", 5000)
         c.readTimeout = 0
+        // Close the underlying socket as soon as cancellation is requested. Plain
+        // invokeOnCompletion only fires after the coroutine body finishes, which
+        // never happens while readLine() is blocked waiting for the next event.
+        val cancelHandle = coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion(
+            onCancelling = true,
+            invokeImmediately = true
+        ) {
+            runCatching { c.disconnect() }
+        }
         try {
-            if (c.responseCode !in 200..299) return
+            if (c.responseCode !in 200..299) return@withContext
             BufferedReader(InputStreamReader(c.inputStream)).use { r ->
-                while (true) {
+                while (coroutineContext.isActive) {
                     val line = r.readLine() ?: break
                     if (!onLine(line)) break
                 }
             }
         } catch (_: Exception) {
         } finally {
+            cancelHandle?.dispose()
             runCatching { c.disconnect() }
         }
     }

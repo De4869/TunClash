@@ -2,13 +2,23 @@ package com.mihomo.tproxy
 
 import com.mihomo.tproxy.core.NetworkSnapshot
 import com.mihomo.tproxy.core.NetworkSwitchDebouncer
+import com.mihomo.tproxy.core.isStaleNetworkLost
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 
 class NetworkMonitorTest {
+
+    @Test
+    fun staleNetworkLostIsIgnoredAfterNewNetworkIsActive() {
+        assertFalse(isStaleNetworkLost(-1L, 42L))
+        assertTrue(isStaleNetworkLost(100L, 99L))
+        assertFalse(isStaleNetworkLost(100L, 100L))
+    }
 
     @Test
     fun initialCallbackIgnoredAndRapidFlapsDebouncedIntoSingleSwitch() = runBlocking {

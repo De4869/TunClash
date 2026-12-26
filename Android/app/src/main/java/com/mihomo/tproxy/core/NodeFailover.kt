@@ -206,7 +206,8 @@ object NodeFailover {
     fun evaluateAndRecover(
         api: MihomoApi,
         allowSubRefreshCheck: Boolean = true,
-        directProbe: () -> Boolean = ::defaultDirectProbe
+        directProbe: () -> Boolean = ::defaultDirectProbe,
+        probePauseMs: Long = 300L
     ): FailoverOutcome {
         val cfg = api.configs() ?: return FailoverOutcome.NoOp("api_unavailable")
         if (cfg.optString("mode") == "direct") return FailoverOutcome.NoOp("direct_mode")
@@ -220,16 +221,14 @@ object NodeFailover {
             return FailoverOutcome.NoOp("direct_leaf")
         }
 
-        // Double-probe the active leaf so a single target-site timeout never causes a false switch,
-        // while both dead nodes (0% success) and flaky lossy nodes fail at least one of two probes.
+        // Probe the active leaf twice before declaring it dead so a single transient
+        // target timeout never launches a failover. Returning healthy on the first
+        // success keeps the common path fast.
         val probe1 = api.delay(currentLeaf, timeoutMs = 2200)
-        if (probe1 in 1..2200) {
-            runCatching { Thread.sleep(300) }
-            val probe2 = api.delay(currentLeaf, timeoutMs = 2200)
-            if (probe2 in 1..2200) {
-                return FailoverOutcome.NoOp("current_node_healthy")
-            }
-        }
+        if (probe1 in 1..2200) return FailoverOutcome.NoOp("current_node_healthy")
+        if (probePauseMs > 0L) runCatching { Thread.sleep(probePauseMs) }
+        val probe2 = api.delay(currentLeaf, timeoutMs = 2200)
+        if (probe2 in 1..2200) return FailoverOutcome.NoOp("current_node_healthy")
 
         val groupNames = groupNamesOf(proxies)
         val selObj = proxies.optJSONObject(currentSelection)

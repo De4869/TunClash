@@ -73,6 +73,35 @@ SIZE=$(wc -c < $TMP/core.gz 2>/dev/null)
 echo "downloaded: $SIZE bytes"
 if [ "${SIZE:-0}" -lt 5000000 ]; then echo "failed: file too small"; exit 1; fi
 
+# Verify the downloaded gzip against the sha256 digest published in the GitHub
+# release asset metadata whenever the API response is pretty-printed JSON.
+EXPECTED_SHA=""
+URL_LINE=$(grep -nF "$URL" "$TMP/rel.json" 2>/dev/null | head -1 | cut -d: -f1)
+if [ -n "$URL_LINE" ] && [ "$(wc -l < "$TMP/rel.json" 2>/dev/null | tr -d ' ')" -gt 5 ]; then
+  idx=$URL_LINE
+  while [ "$idx" -ge 1 ] && [ $((URL_LINE - idx)) -le 60 ]; do
+    line=$(sed -n "${idx}p" "$TMP/rel.json" 2>/dev/null)
+    case "$line" in
+      *'"digest"'*'sha256:'*)
+        EXPECTED_SHA=$(printf '%s\n' "$line" | sed -n 's/.*"digest":[[:space:]]*"sha256:\([0-9a-fA-F]*\)".*/\1/p' | head -1 | tr 'A-F' 'a-f')
+        [ -n "$EXPECTED_SHA" ] && break
+        ;;
+      *'{'*) break ;;
+    esac
+    idx=$((idx - 1))
+  done
+fi
+if [ -n "$EXPECTED_SHA" ]; then
+  ACTUAL_SHA=$(sha256sum "$TMP/core.gz" 2>/dev/null | cut -d' ' -f1 | tr 'A-F' 'a-f')
+  if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+    echo "failed: sha256 mismatch ($ACTUAL_SHA != $EXPECTED_SHA)"
+    exit 1
+  fi
+  echo "sha256 verified: $ACTUAL_SHA"
+else
+  echo "warning: release sha256 digest unavailable; relying on gzip/ELF/version checks"
+fi
+
 # Validate the complete candidate before touching the installed core.
 rm -f $BIN.new
 gzip -t $TMP/core.gz || { echo "failed: gzip"; exit 1; }

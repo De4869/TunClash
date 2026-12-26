@@ -2361,10 +2361,24 @@ class CoreRepository(
                 _coreState.update { it.copy(version = current) }
             }
             if (CoreUpdater.isNewer(rel.version, current)) {
-                _updateState.update { it.copy(coreUpdateVersion = rel.version, coreUpdateUrl = rel.url, coreUpdateSize = rel.size) }
+                _updateState.update {
+                    it.copy(
+                        coreUpdateVersion = rel.version,
+                        coreUpdateUrl = rel.url,
+                        coreUpdateSize = rel.size,
+                        coreUpdateSha256 = rel.sha256
+                    )
+                }
                 emitMessage("发现新内核 ${rel.version}")
             } else {
-                _updateState.update { it.copy(coreUpdateVersion = "", coreUpdateUrl = "") }
+                _updateState.update {
+                    it.copy(
+                        coreUpdateVersion = "",
+                        coreUpdateUrl = "",
+                        coreUpdateSize = 0L,
+                        coreUpdateSha256 = ""
+                    )
+                }
                 emitMessage("已是最新版本 $current")
             }
         }
@@ -2394,6 +2408,7 @@ class CoreRepository(
                         useProxy = _coreState.value.coreRunning,
                         expectedSize = _updateState.value.coreUpdateSize,
                         proxyPort = currentMixedPort(),
+                        expectedSha256 = _updateState.value.coreUpdateSha256,
                         onProgress = { p -> _updateState.update { it.copy(coreUpdateProgress = p) } }
                     )
                     if (!downloaded) {
@@ -2417,7 +2432,7 @@ class CoreRepository(
                         core.clearBackup()
                         cachedInstalledVersion = expected
                         _coreState.update { it.copy(version = expected) }
-                        _updateState.update { it.copy(coreUpdateVersion = "", coreUpdateUrl = "", coreUpdateSize = 0L) }
+                        _updateState.update { it.copy(coreUpdateVersion = "", coreUpdateUrl = "", coreUpdateSize = 0L, coreUpdateSha256 = "") }
                         refreshStatus(light = true)
                         emitMessage("内核已更新到 $version")
                     } else if (core.restoreBackup()) {

@@ -2,4 +2,12 @@
 <resources>
     <string name="widget_name">TunClash 快捷控制</string>
     <string name="widget_description">查看代理状态与当前节点，一键开关代理或测速优选</string>
+    <string name="shortcut_toggle_short">代理开关</string>
+    <string name="shortcut_toggle_long">开启或暂停代理</string>
+    <string name="shortcut_nodes_short">节点</string>
+    <string name="shortcut_nodes_long">切换节点</string>
+    <string name="shortcut_speedtest_short">测速优选</string>
+    <string name="shortcut_speedtest_long">测速并自动选择最快节点</string>
+    <string name="shortcut_widget_short">添加小组件</string>
+    <string name="shortcut_widget_long">添加桌面小组件</string>
 </resources>

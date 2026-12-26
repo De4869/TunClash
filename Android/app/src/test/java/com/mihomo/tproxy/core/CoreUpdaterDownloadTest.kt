@@ -2,10 +2,14 @@ package com.mihomo.tproxy.core
 
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.net.ServerSocket
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 class CoreUpdaterDownloadTest {
@@ -82,6 +86,42 @@ class CoreUpdaterDownloadTest {
                 CoreUpdater.downloadToFile("$base/file-bad", badFile, false, 20_000L) {}
             )
             org.junit.Assert.assertFalse(badFile.exists())
+        } finally {
+            okFile.delete()
+            badFile.delete()
+        }
+    }
+
+    @Test
+    fun enforcesExpectedSha256WhenProvided() {
+        val body = ByteArray(90_000) { (it % 251).toByte() }
+        val goodSha = MessageDigest.getInstance("SHA-256")
+            .digest(body)
+            .joinToString("") { "%02x".format(it) }
+
+        endpoint(body.size, body)
+        assertArrayEquals(
+            body,
+            CoreUpdater.download("$base/sha-ok", false, body.size.toLong(), expectedSha256 = goodSha) {}
+        )
+
+        endpoint(body.size, body)
+        assertNull(
+            CoreUpdater.download("$base/sha-bad", false, body.size.toLong(), expectedSha256 = "0".repeat(64)) {}
+        )
+
+        val okFile = File.createTempFile("tc-sha-ok-", ".gz")
+        val badFile = File.createTempFile("tc-sha-bad-", ".gz")
+        try {
+            endpoint(body.size, body)
+            assertTrue(
+                CoreUpdater.downloadToFile("$base/file-sha-ok", okFile, false, body.size.toLong(), expectedSha256 = goodSha) {}
+            )
+            endpoint(body.size, body)
+            assertFalse(
+                CoreUpdater.downloadToFile("$base/file-sha-bad", badFile, false, body.size.toLong(), expectedSha256 = "f".repeat(64)) {}
+            )
+            assertFalse(badFile.exists())
         } finally {
             okFile.delete()
             badFile.delete()

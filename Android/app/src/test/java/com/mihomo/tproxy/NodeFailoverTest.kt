@@ -226,4 +226,97 @@ class NodeFailoverTest {
         assertEquals(12, decoded.subUpdateHours)
         assertFalse(decoded.autoFailover)
     }
+
+    @Test
+    fun transientSingleProbeFailureDoesNotSwitchHealthyNode() {
+        val probeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val selects = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    sock.use { s ->
+                        val rawIn = java.io.BufferedInputStream(s.getInputStream())
+                        fun readHeaderLine(): String? {
+                            val baos = java.io.ByteArrayOutputStream()
+                            while (true) {
+                                val b = rawIn.read()
+                                if (b == -1) return if (baos.size() == 0) null else baos.toString("ISO-8859-1")
+                                if (b == '\n'.code) {
+                                    val bytes = baos.toByteArray()
+                                    val len = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+                                    return String(bytes, 0, len, Charsets.ISO_8859_1)
+                                }
+                                baos.write(b)
+                            }
+                        }
+                        val reqLine = readHeaderLine() ?: return@use
+                        val parts = reqLine.split(' ')
+                        val method = parts.getOrElse(0) { "" }
+                        val path = parts.getOrElse(1) { "" }.substringBefore('?')
+                        var contentLen = 0
+                        while (true) {
+                            val h = readHeaderLine() ?: break
+                            if (h.isEmpty()) break
+                            if (h.lowercase().startsWith("content-length:")) {
+                                contentLen = h.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (contentLen > 0) {
+                            val buf = ByteArray(contentLen)
+                            var off = 0
+                            while (off < contentLen) {
+                                val r = rawIn.read(buf, off, contentLen - off)
+                                if (r < 0) break
+                                off += r
+                            }
+                        }
+                        val (code, resp) = when {
+                            method == "GET" && path == "/configs" -> 200 to """{"mode":"rule"}"""
+                            method == "GET" && path == "/proxies" -> 200 to """
+                                {"proxies":{
+                                  "GLOBAL":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},
+                                  "雪山·Link":{"type":"Selector","now":"HK 01","all":["HK 01","HK 02"]},
+                                  "HK 01":{"type":"Shadowsocks"},
+                                  "HK 02":{"type":"Shadowsocks"}
+                                }}
+                            """.trimIndent()
+                            method == "GET" && path.startsWith("/proxies/") && path.endsWith("/delay") -> {
+                                val n = probeCalls.incrementAndGet()
+                                if (n == 1) 504 to """{"message":"timeout"}""" else 200 to """{"delay":50}"""
+                            }
+                            method == "PUT" && path.startsWith("/proxies/") -> {
+                                selects.incrementAndGet()
+                                204 to ""
+                            }
+                            else -> 200 to "{}"
+                        }
+                        val payload = resp.toByteArray(Charsets.UTF_8)
+                        val out = s.getOutputStream()
+                        val status = if (code == 204) "204 No Content" else "$code OK"
+                        out.write(
+                            ("HTTP/1.1 $status\r\nContent-Type: application/json\r\n" +
+                                "Content-Length: ${payload.size}\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII)
+                        )
+                        if (payload.isNotEmpty()) out.write(payload)
+                        out.flush()
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val api = MihomoApi(secret = "s", port = server.localPort)
+            val outcome = NodeFailover.evaluateAndRecover(api, directProbe = { true }, probePauseMs = 0L)
+            assertEquals(FailoverOutcome.NoOp("current_node_healthy"), outcome)
+            assertEquals(2, probeCalls.get())
+            assertEquals(0, selects.get())
+        } finally {
+            runCatching { server.close() }
+            worker.join(1000)
+        }
+    }
 }

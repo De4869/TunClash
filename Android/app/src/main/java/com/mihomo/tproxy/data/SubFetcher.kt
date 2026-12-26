@@ -1,5 +1,6 @@
 package com.mihomo.tproxy.data
 
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -24,6 +25,7 @@ data class SubResult(
 object SubFetcher {
 
     const val DEFAULT_UA = "clash.meta/v1.19.36 (TunClash)"
+    const val MAX_RESPONSE_BYTES = 24 * 1024 * 1024
 
     /** Accepts any server certificate. Only used when the user opts in (self-signed / intranet). */
     private val insecureSocketFactory: SSLSocketFactory by lazy {
@@ -42,16 +44,26 @@ object SubFetcher {
         url: String,
         timeoutMs: Int = 20000,
         insecure: Boolean = false,
-        proxyPort: Int? = null
+        proxyPort: Int? = null,
+        maxBytes: Int = MAX_RESPONSE_BYTES
     ): SubResult {
+        val limit = maxBytes.coerceAtLeast(1)
         if (proxyPort != null && proxyPort in 1024..65535) {
             val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort))
             val viaProxy = runCatching {
-                fetchOnce(url, minOf(timeoutMs, 7000), timeoutMs, insecure, proxy)
+                fetchOnce(url, minOf(timeoutMs, 7000), timeoutMs, insecure, proxy, limit)
             }
             if (viaProxy.isSuccess) return viaProxy.getOrThrow()
         }
-        return fetchOnce(url, timeoutMs, timeoutMs, insecure, null)
+        return fetchOnce(url, timeoutMs, timeoutMs, insecure, null, limit)
+    }
+
+    private fun isHttpUrl(value: String): Boolean {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+        val url = runCatching { URL(trimmed) }.getOrNull() ?: return false
+        val scheme = url.protocol?.lowercase() ?: return false
+        return (scheme == "http" || scheme == "https") && !url.host.isNullOrBlank()
     }
 
     private fun fetchOnce(
@@ -59,11 +71,13 @@ object SubFetcher {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
         insecure: Boolean,
-        proxy: Proxy?
+        proxy: Proxy?,
+        maxBytes: Int
     ): SubResult {
         var current = url.trim()
         var redirects = 0
         while (redirects < 6) {
+            if (!isHttpUrl(current)) error("不支持的订阅地址协议")
             val u = URL(current)
             val c = ((if (proxy != null) u.openConnection(proxy) else u.openConnection()) as HttpURLConnection).apply {
                 connectTimeout = connectTimeoutMs
@@ -80,18 +94,35 @@ object SubFetcher {
                 val code = c.responseCode
                 if (code in 300..399) {
                     val loc = c.getHeaderField("Location") ?: error("重定向地址缺失")
-                    c.disconnect()
-                    current = if (loc.startsWith("http")) loc else URL(URL(current), loc).toString()
+                    val next = runCatching { URL(u, loc).toString() }.getOrNull()
+                        ?: error("重定向地址无效")
+                    if (!isHttpUrl(next)) error("不支持的订阅重定向协议")
+                    current = next
                     redirects++
                     continue
                 }
                 if (code !in 200..299) error("HTTP " + code)
+                if (c.contentLengthLong > maxBytes.toLong()) error("订阅内容超过大小限制")
                 val info = c.getHeaderField("subscription-userinfo") ?: c.getHeaderField("Subscription-Userinfo") ?: ""
                 val rawTitle = c.getHeaderField("content-disposition")?.let { cd ->
                     Regex("""filename\*?=(?:UTF-8''|")?([^";]+)""").find(cd)?.groupValues?.get(1)
                 } ?: ""
                 val title = runCatching { java.net.URLDecoder.decode(rawTitle, "UTF-8") }.getOrDefault(rawTitle)
-                val text = c.inputStream.bufferedReader().use { it.readText() }
+                val bytes = c.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        total += read
+                        if (total > maxBytes) error("订阅内容超过大小限制")
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
+                val text = bytes.toString(Charsets.UTF_8)
                 var up = 0L; var down = 0L; var total = 0L; var expire = 0L
                 info.split(";").forEach { kv ->
                     val k = kv.substringBefore("=").trim().lowercase()
